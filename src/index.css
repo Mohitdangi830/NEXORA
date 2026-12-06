@@ -1,0 +1,136 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+  --font-sans: 'DM Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  --accent: #7C5CFF;
+  --accent-hover: #6A48F5;
+  --accent-muted: rgba(124, 92, 255, 0.14);
+  --accent-cyan: #22D3EE;
+  --accent-lime: #A3E635;
+}
+
+[data-accent="violet"] {
+  --accent: #7C5CFF;
+  --accent-hover: #6A48F5;
+  --accent-muted: rgba(124, 92, 255, 0.14);
+}
+
+[data-accent="cyan"] {
+  --accent: #0891B2;
+  --accent-hover: #0E7490;
+  --accent-muted: rgba(8, 145, 178, 0.15);
+}
+
+.dark[data-accent="cyan"] {
+  --accent: #22D3EE;
+  --accent-hover: #06B6D4;
+  --accent-muted: rgba(34, 211, 238, 0.15);
+}
+
+[data-accent="lime"] {
+  --accent: #65A30D;
+  --accent-hover: #4D7C0F;
+  --accent-muted: rgba(101, 163, 13, 0.14);
+}
+
+.dark[data-accent="lime"] {
+  --accent: #A3E635;
+  --accent-hover: #84CC16;
+  --accent-muted: rgba(163, 230, 53, 0.14);
+}
+
+[data-accent="amber"] {
+  --accent: #D97706;
+  --accent-hover: #B45309;
+  --accent-muted: rgba(217, 119, 6, 0.15);
+}
+
+.dark[data-accent="amber"] {
+  --accent: #FBBF24;
+  --accent-hover: #F59E0B;
+  --accent-muted: rgba(251, 191, 36, 0.15);
+}
+
+body {
+  font-family: var(--font-sans);
+  letter-spacing: -0.005em;
+}
+
+.dark body {
+  letter-spacing: 0.005em;
+}
+
+h1, h2, h3, .font-display {
+  font-family: var(--font-display);
+  text-wrap: balance;
+}
+
+.font-mono, .tabular-nums {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Official Google Sign-In button styling */
+.gsi-material-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 6px;
+  border: 1px solid #D1D5DB;
+  background-color: #FFFFFF;
+  color: #1F2937;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms ease;
+}
+
+.gsi-material-button:hover {
+  background-color: #F3F4F6;
+  border-color: #9CA3AF;
+}
+
+.dark .gsi-material-button {
+  background-color: #151922;
+  border-color: #2B3140;
+  color: #F4F5F8;
+}
+
+.dark .gsi-material-button:hover {
+  background-color: #1D2230;
+  border-color: #3E475C;
+}
+
+/* Subtle architectural scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

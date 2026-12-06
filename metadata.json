@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA — Team Operating System",
+  "description": "One Workspace. Infinite Possibilities. Private digital headquarters for projects, files, events, hackathons, ideas, tasks, team collaboration, and Gemini AI intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,475 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile and workspace preferences isolated per user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "bio": { "type": "string", "maxLength": 500 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "accentColor": { "type": "string", "enum": ["violet", "cyan", "lime", "amber"] },
+        "density": { "type": "string", "enum": ["comfortable", "compact"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "theme", "accentColor", "density", "createdAt", "updatedAt"]
+    },
+    "UserMembership": {
+      "title": "UserMembership",
+      "description": "User-scoped index of workspaces this user belongs to.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceName": { "type": "string", "maxLength": 120 },
+        "workspaceType": { "type": "string", "enum": ["personal", "team"] },
+        "role": { "type": "string", "enum": ["owner", "admin", "editor", "viewer"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "workspaceName", "workspaceType", "role", "joinedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Top-level personal or shared team workspace.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500 },
+        "type": { "type": "string", "enum": ["personal", "team"] },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accentColor": { "type": "string", "enum": ["violet", "cyan", "lime", "amber"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "type", "ownerId", "accentColor", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Role-based membership record governing access to all workspace subcollections.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "enum": ["owner", "admin", "editor", "viewer"] },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "displayName", "role", "joinedAt", "lastActiveAt"]
+    },
+    "Invitation": {
+      "title": "Invitation",
+      "description": "Workspace invitation addressed to a verified email.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceName": { "type": "string", "maxLength": 120 },
+        "inviteeEmail": { "type": "string", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["admin", "editor", "viewer"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "invitedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invitedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "workspaceName", "inviteeEmail", "role", "status", "invitedBy", "invitedByName", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Team or personal project inside Project Vault.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "coverImage": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "maxLength": 60 },
+        "technologies": { "type": "array" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "memberIds": { "type": "array" },
+        "startDate": { "type": "string", "maxLength": 40 },
+        "targetDeadline": { "type": "string", "maxLength": 40 },
+        "completionDate": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Planning", "Development", "Testing", "Completed", "On Hold", "Archived"] },
+        "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+        "githubUrl": { "type": "string", "maxLength": 500 },
+        "deploymentUrl": { "type": "string", "maxLength": 500 },
+        "docsUrl": { "type": "string", "maxLength": 500 },
+        "notes": { "type": "string", "maxLength": 5000 },
+        "progress": { "type": "number" },
+        "sourceIdeaId": { "type": "string", "maxLength": 128 },
+        "version": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "category", "ownerId", "ownerName", "status", "priority", "progress", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ProjectMilestone": {
+      "title": "ProjectMilestone",
+      "description": "Milestone linked to a workspace project.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "dueDate": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Pending", "In Progress", "Completed"] },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "projectId", "title", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Folder": {
+      "title": "Folder",
+      "description": "Nested folder inside the Cloud File Vault.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ProjectFile": {
+      "title": "ProjectFile",
+      "description": "File metadata stored in Firebase Storage or linked from Google Drive.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 200 },
+        "folderId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "size": { "type": "number" },
+        "storagePath": { "type": "string", "maxLength": 500 },
+        "downloadUrl": { "type": "string", "maxLength": 1500 },
+        "source": { "type": "string", "enum": ["firebase", "google_drive", "external"] },
+        "version": { "type": "number" },
+        "starred": { "type": "boolean" },
+        "shared": { "type": "boolean" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "mimeType", "size", "source", "version", "starred", "shared", "ownerId", "ownerName", "createdBy", "createdAt", "updatedAt"]
+    },
+    "WorkspaceEvent": {
+      "title": "WorkspaceEvent",
+      "description": "Calendar event, meeting, workshop, or deadline.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "eventType": { "type": "string", "maxLength": 60 },
+        "organizer": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 40 },
+        "time": { "type": "string", "maxLength": 40 },
+        "location": { "type": "string", "maxLength": 200 },
+        "meetingUrl": { "type": "string", "maxLength": 500 },
+        "registrationUrl": { "type": "string", "maxLength": 500 },
+        "lastRegistrationDate": { "type": "string", "maxLength": 40 },
+        "attendeeIds": { "type": "array" },
+        "checklist": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Scheduled", "Attending", "Completed", "Cancelled"] },
+        "googleEventId": { "type": "string", "maxLength": 200 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "eventType", "date", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Opportunity": {
+      "title": "Opportunity",
+      "description": "Hackathon, competition, internship, scholarship, or startup program.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 60 },
+        "organizer": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "website": { "type": "string", "maxLength": 500 },
+        "registrationUrl": { "type": "string", "maxLength": 500 },
+        "deadline": { "type": "string", "maxLength": 40 },
+        "eventDates": { "type": "string", "maxLength": 80 },
+        "location": { "type": "string", "maxLength": 160 },
+        "mode": { "type": "string", "enum": ["Online", "Offline", "Hybrid"] },
+        "eligibility": { "type": "string", "maxLength": 300 },
+        "teamSize": { "type": "string", "maxLength": 60 },
+        "prizeDetails": { "type": "string", "maxLength": 300 },
+        "skills": { "type": "array" },
+        "prepNotes": { "type": "string", "maxLength": 3000 },
+        "status": { "type": "string", "enum": ["Interested", "Planning", "Registration Pending", "Registered", "Preparing", "Submitted", "Shortlisted", "Completed"] },
+        "assignedMemberIds": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "category", "mode", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Idea": {
+      "title": "Idea",
+      "description": "Idea Bank record capable of transitioning into a Project.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "category": { "type": "string", "maxLength": 60 },
+        "tags": { "type": "array" },
+        "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+        "status": { "type": "string", "enum": ["New", "Under Discussion", "Approved", "In Development", "Completed", "Rejected", "Archived"] },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "votesCount": { "type": "number" },
+        "voterIds": { "type": "array" },
+        "implementationPlan": { "type": "string", "maxLength": 4000 },
+        "relatedProjectId": { "type": "string", "maxLength": 128 },
+        "relatedOpportunityId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "category", "priority", "status", "authorId", "authorName", "votesCount", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Actionable personal, project, event, or hackathon task.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 180 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "taskType": { "type": "string", "maxLength": 60 },
+        "assignedTo": { "type": "string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "maxLength": 120 },
+        "dueDate": { "type": "string", "maxLength": 40 },
+        "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+        "status": { "type": "string", "enum": ["Todo", "In Progress", "Review", "Done"] },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "checklist": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "taskType", "priority", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Reminder": {
+      "title": "Reminder",
+      "description": "Scheduled reminder with recurrence and snooze support.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 180 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "remindAt": { "type": "string", "maxLength": 60 },
+        "recurrence": { "type": "string", "enum": ["One-time", "Daily", "Weekly", "Custom"] },
+        "status": { "type": "string", "enum": ["Active", "Snoozed", "Completed"] },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "remindAt", "recurrence", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "Contextual team comment on a project, idea, event, task, or opportunity.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["project", "idea", "event", "task", "opportunity"] },
+        "targetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "content": { "type": "string", "maxLength": 2000 },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "targetType", "targetId", "content", "authorId", "authorName", "createdBy", "createdAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Team announcement or pinned update.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "content": { "type": "string", "maxLength": 3000 },
+        "pinned": { "type": "boolean" },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "content", "pinned", "authorId", "authorName", "createdBy", "createdAt", "updatedAt"]
+    },
+    "MeetingNote": {
+      "title": "MeetingNote",
+      "description": "Meeting notes, transcript, and reviewed Gemini AI extractions.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "meetingDate": { "type": "string", "maxLength": 40 },
+        "rawNotes": { "type": "string", "maxLength": 15000 },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "decisions": { "type": "array" },
+        "actionItems": { "type": "array" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "meetingDate", "rawNotes", "authorId", "authorName", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "In-app notification entry for a workspace member.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "maxLength": 60 },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 600 },
+        "read": { "type": "boolean" },
+        "linkTab": { "type": "string", "maxLength": 60 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "targetUid", "category", "title", "message", "read", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable audit log entry of workspace activity.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 120 },
+        "entityType": { "type": "string", "maxLength": 60 },
+        "entityTitle": { "type": "string", "maxLength": 200 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "actorId", "actorName", "action", "entityType", "entityTitle", "createdBy", "createdAt"]
+    },
+    "AutomationRule": {
+      "title": "AutomationRule",
+      "description": "Workspace automation rule linking a trigger to an action.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 140 },
+        "trigger": { "type": "string", "maxLength": 80 },
+        "action": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 400 },
+        "enabled": { "type": "boolean" },
+        "runCount": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "trigger", "action", "enabled", "runCount", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AiConversation": {
+      "title": "AiConversation",
+      "description": "Saved Gemini AI conversation thread scoped to workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "contextType": { "type": "string", "maxLength": 60 },
+        "messages": { "type": "array" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "contextType", "ownerId", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Achievement": {
+      "title": "Achievement",
+      "description": "Verified team achievement or certificate entry.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "issuer": { "type": "string", "maxLength": 140 },
+        "dateEarned": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "credentialUrl": { "type": "string", "maxLength": 500 },
+        "recipientName": { "type": "string", "maxLength": 120 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "issuer", "dateEarned", "category", "recipientName", "createdBy", "createdAt", "updatedAt"]
+    },
+    "IntegrationState": {
+      "title": "IntegrationState",
+      "description": "External integration status metadata (no tokens or secrets stored).",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["github", "google_calendar", "google_drive", "gmail"] },
+        "connected": { "type": "boolean" },
+        "accountLabel": { "type": "string", "maxLength": 200 },
+        "lastSyncedAt": { "type": "string", "maxLength": 60 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "provider", "connected", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": "UserProfile", "description": "Private user profile with PII isolated to owner." },
+    "/users/{userId}/memberships/{workspaceId}": { "schema": "UserMembership", "description": "Workspaces this user belongs to." },
+    "/invitations/{inviteId}": { "schema": "Invitation", "description": "Workspace invitations queryable by invitee email or inviter." },
+    "/workspaces/{workspaceId}": { "schema": "Workspace", "description": "Personal or team workspace root." },
+    "/workspaces/{workspaceId}/members/{memberUid}": { "schema": "WorkspaceMember", "description": "Master gate membership records with RBAC roles." },
+    "/workspaces/{workspaceId}/projects/{projectId}": { "schema": "Project", "description": "Project Vault items." },
+    "/workspaces/{workspaceId}/projectMilestones/{milestoneId}": { "schema": "ProjectMilestone", "description": "Project milestones." },
+    "/workspaces/{workspaceId}/folders/{folderId}": { "schema": "Folder", "description": "Cloud File Vault folders." },
+    "/workspaces/{workspaceId}/projectFiles/{fileId}": { "schema": "ProjectFile", "description": "Cloud File Vault metadata." },
+    "/workspaces/{workspaceId}/events/{eventId}": { "schema": "WorkspaceEvent", "description": "Events and Calendar entries." },
+    "/workspaces/{workspaceId}/opportunities/{opportunityId}": { "schema": "Opportunity", "description": "Hackathon Radar and Opportunities." },
+    "/workspaces/{workspaceId}/ideas/{ideaId}": { "schema": "Idea", "description": "Idea Bank items." },
+    "/workspaces/{workspaceId}/tasks/{taskId}": { "schema": "Task", "description": "Workspace and personal tasks." },
+    "/workspaces/{workspaceId}/reminders/{reminderId}": { "schema": "Reminder", "description": "Smart reminders." },
+    "/workspaces/{workspaceId}/comments/{commentId}": { "schema": "Comment", "description": "Contextual discussion comments." },
+    "/workspaces/{workspaceId}/announcements/{announcementId}": { "schema": "Announcement", "description": "Team announcements." },
+    "/workspaces/{workspaceId}/meetingNotes/{noteId}": { "schema": "MeetingNote", "description": "Meeting notes and AI summaries." },
+    "/workspaces/{workspaceId}/notifications/{notificationId}": { "schema": "Notification", "description": "Unified notifications." },
+    "/workspaces/{workspaceId}/activityLogs/{logId}": { "schema": "ActivityLog", "description": "Immutable workspace activity feed." },
+    "/workspaces/{workspaceId}/automationRules/{ruleId}": { "schema": "AutomationRule", "description": "Workspace automation rules." },
+    "/workspaces/{workspaceId}/aiConversations/{convId}": { "schema": "AiConversation", "description": "Saved Gemini AI conversations." },
+    "/workspaces/{workspaceId}/achievements/{achievementId}": { "schema": "Achievement", "description": "Achievements and certificates." },
+    "/workspaces/{workspaceId}/integrations/{integrationId}": { "schema": "IntegrationState", "description": "Integration connection metadata." }
+  }
+}
