@@ -1,12 +1,13 @@
 import 'dotenv/config';
-import express, { Request, Response, NextFunction } from 'express';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
+import { Storage } from '@google-cloud/storage';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,17 +15,93 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Load public Firebase config for server-side ID token & workspace membership verification
+// Load public Firebase config for server-side ID token, Firestore RBAC & Cloud Storage bucket resolution
 const firebaseAppletConfig = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf-8')
-) as { projectId: string; apiKey: string; firestoreDatabaseId?: string };
+) as { projectId: string; apiKey: string; storageBucket?: string; firestoreDatabaseId?: string };
 const FIRESTORE_DB_ID =
   firebaseAppletConfig.firestoreDatabaseId || 'ai-studio-05774744-7e56-4b01-bf77-735df849506a';
-const UPLOADS_ROOT = path.resolve(__dirname, 'uploads');
-fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
+const STORAGE_BUCKET_NAME = (
+  process.env.FIREBASE_STORAGE_BUCKET ||
+  firebaseAppletConfig.storageBucket ||
+  `${firebaseAppletConfig.projectId}.firebasestorage.app`
+).trim();
 
+// Persistent cloud object storage via Application Default Credentials (no private keys in code/env)
+const gcsStorage = new Storage({ projectId: firebaseAppletConfig.projectId });
+const vaultBucket = gcsStorage.bucket(STORAGE_BUCKET_NAME);
+
+const MAX_VAULT_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_STORED_NAME_RE = /^[a-zA-Z0-9._-]{1,220}$/;
+
+const ALLOWED_VAULT_EXTENSIONS = new Set([
+  // Documents & office
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.rtf',
+  // Plain text, docs, data & configs
+  '.txt', '.md', '.csv', '.tsv', '.json', '.yaml', '.yml', '.xml', '.toml', '.ini', '.log',
+  // Safe raster images (SVG intentionally excluded to prevent script execution)
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp', '.ico',
+  // Audio / video
+  '.mp4', '.webm', '.mov', '.mp3', '.wav', '.ogg',
+  // Archives & design assets
+  '.zip', '.tar', '.gz', '.tgz', '.7z', '.rar', '.fig', '.sketch', '.psd', '.ai', '.xd',
+  // Source code
+  '.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs', '.java', '.kt', '.swift',
+  '.c', '.cpp', '.h', '.hpp', '.cs', '.rb', '.sql', '.css', '.scss', '.less', '.graphql',
+]);
+
+function isAllowedVaultFilename(filename: string): boolean {
+  const ext = path.extname(filename).toLowerCase();
+  if (!ext) return false;
+  return ALLOWED_VAULT_EXTENSIONS.has(ext);
+}
+
+function classifyStorageError(err: unknown): {
+  httpStatus: number;
+  reason: 'bucket_not_found' | 'permission_denied' | 'credentials_missing' | 'storage_error';
+  message: string;
+} {
+  const code = (err as { code?: number | string })?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+
+  if (code === 404 || lower.includes('bucket does not exist') || lower.includes('not found')) {
+    return {
+      httpStatus: 503,
+      reason: 'bucket_not_found',
+      message: `Firebase Cloud Storage bucket "${STORAGE_BUCKET_NAME}" is not provisioned yet. Enable Storage in Firebase Console for project "${firebaseAppletConfig.projectId}".`,
+    };
+  }
+  if (
+    code === 403 ||
+    lower.includes('permission') ||
+    lower.includes('forbidden') ||
+    lower.includes('caller does not have storage')
+  ) {
+    return {
+      httpStatus: 503,
+      reason: 'permission_denied',
+      message: `Cloud Storage access denied for bucket "${STORAGE_BUCKET_NAME}". Grant Storage Object Admin to the server service account in Google Cloud IAM.`,
+    };
+  }
+  if (
+    code === 401 ||
+    lower.includes('could not load the default credentials') ||
+    lower.includes('unauthenticated')
+  ) {
+    return {
+      httpStatus: 503,
+      reason: 'credentials_missing',
+      message: `Server cloud credentials are not available for bucket "${STORAGE_BUCKET_NAME}".`,
+    };
+  }
+  return {
+    httpStatus: 502,
+    reason: 'storage_error',
+    message: 'Cloud object storage is temporarily unavailable.',
+  };
+}
 
 async function verifyFirebaseUser(
   authHeader: string | undefined
@@ -61,10 +138,10 @@ async function verifyWorkspaceMember(
   authHeader: string | undefined,
   workspaceId: string,
   allowedRoles: string[] = ['owner', 'admin', 'editor', 'viewer']
-): Promise<{ uid: string; role: string } | null> {
+): Promise<{ uid: string; role: string; idToken: string } | null> {
   if (!SAFE_ID_RE.test(workspaceId)) return null;
   const authUser = await verifyFirebaseUser(authHeader);
-  if (!authUser) return null;
+  if (!authUser || !authUser.emailVerified) return null;
 
   try {
     const memberUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -79,7 +156,7 @@ async function verifyWorkspaceMember(
     const memberDoc = (await memberRes.json()) as { fields?: { role?: { stringValue?: string } } };
     const role = memberDoc.fields?.role?.stringValue || '';
     if (!allowedRoles.includes(role)) return null;
-    return { uid: authUser.uid, role };
+    return { uid: authUser.uid, role, idToken: authUser.idToken };
   } catch {
     return null;
   }
@@ -88,8 +165,34 @@ async function verifyWorkspaceMember(
 async function verifyWorkspaceEditor(
   authHeader: string | undefined,
   workspaceId: string
-): Promise<{ uid: string; role: string } | null> {
+): Promise<{ uid: string; role: string; idToken: string } | null> {
   return verifyWorkspaceMember(authHeader, workspaceId, ['owner', 'admin', 'editor']);
+}
+
+async function fetchProjectFileOwner(
+  workspaceId: string,
+  fileId: string,
+  idToken: string
+): Promise<{ exists: boolean; ownerId: string | null }> {
+  if (!SAFE_ID_RE.test(workspaceId) || !SAFE_ID_RE.test(fileId)) {
+    return { exists: false, ownerId: null };
+  }
+  try {
+    const fileDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseAppletConfig.projectId
+    )}/databases/${encodeURIComponent(FIRESTORE_DB_ID)}/documents/workspaces/${encodeURIComponent(
+      workspaceId
+    )}/projectFiles/${encodeURIComponent(fileId)}`;
+    const res = await fetch(fileDocUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (res.status === 404) return { exists: false, ownerId: null };
+    if (!res.ok) return { exists: true, ownerId: null };
+    const docData = (await res.json()) as { fields?: { ownerId?: { stringValue?: string } } };
+    return { exists: true, ownerId: docData.fields?.ownerId?.stringValue || null };
+  } catch {
+    return { exists: true, ownerId: null };
+  }
 }
 
 function getSafeMimeForExtension(filename: string): { mime: string; inline: boolean } {
@@ -202,6 +305,7 @@ function parseGitHubRepoSlug(input: string): { owner: string; repo: string } | n
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(cookieParser());
   app.use(express.json({ limit: '2mb' }));
@@ -212,7 +316,40 @@ async function startServer() {
 
   app.use('/api', apiRateLimit);
 
-  // ==================== NEXORA FILE VAULT STORAGE ====================
+  // ==================== NEXORA PERSISTENT CLOUD FILE VAULT ====================
+
+  app.get('/api/vault/status', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseUser(req.headers.authorization);
+    if (!authUser || !authUser.emailVerified) {
+      return res.status(401).json({ error: 'Sign in with a verified NEXORA account.' });
+    }
+    try {
+      const [exists] = await vaultBucket.exists();
+      if (!exists) {
+        return res.json({
+          provider: 'firebase-cloud-storage',
+          bucket: STORAGE_BUCKET_NAME,
+          ready: false,
+          reason: 'bucket_not_found',
+          message: `Firebase Cloud Storage bucket "${STORAGE_BUCKET_NAME}" is not provisioned yet. Enable Storage in Firebase Console for project "${firebaseAppletConfig.projectId}".`,
+        });
+      }
+      return res.json({
+        provider: 'firebase-cloud-storage',
+        bucket: STORAGE_BUCKET_NAME,
+        ready: true,
+      });
+    } catch (err) {
+      const classified = classifyStorageError(err);
+      return res.json({
+        provider: 'firebase-cloud-storage',
+        bucket: STORAGE_BUCKET_NAME,
+        ready: false,
+        reason: classified.reason,
+        message: classified.message,
+      });
+    }
+  });
 
   app.post(
     '/api/vault/upload',
@@ -221,7 +358,12 @@ async function startServer() {
       try {
         const workspaceId = String(req.headers['x-workspace-id'] || '').trim();
         const fileId = String(req.headers['x-file-id'] || '').trim();
-        const rawName = decodeURIComponent(String(req.headers['x-file-name'] || 'file')).trim();
+        let rawName = 'file';
+        try {
+          rawName = decodeURIComponent(String(req.headers['x-file-name'] || 'file')).trim();
+        } catch {
+          return res.status(400).json({ error: 'Malformed filename header.' });
+        }
 
         if (!SAFE_ID_RE.test(workspaceId) || !SAFE_ID_RE.test(fileId)) {
           return res.status(400).json({ error: 'Invalid workspace or file identifier.' });
@@ -236,37 +378,51 @@ async function startServer() {
         if (!Buffer.isBuffer(body) || body.length === 0) {
           return res.status(400).json({ error: 'Empty file upload payload.' });
         }
-        if (body.length > 25 * 1024 * 1024) {
+        if (body.length > MAX_VAULT_UPLOAD_BYTES) {
           return res.status(413).json({ error: 'File exceeds the 25 MB limit.' });
         }
 
         const safeBase = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'file';
+        if (!isAllowedVaultFilename(safeBase)) {
+          return res.status(415).json({
+            error: 'Unsupported or restricted file type. Allowed formats include PDF, Office docs, images (PNG/JPG/WebP), archives, and source code files.',
+          });
+        }
+
         const storedName = `${fileId}_${safeBase}`;
-        if (!SAFE_STORED_NAME_RE.test(storedName)) {
+        if (!SAFE_STORED_NAME_RE.test(storedName) || storedName.includes('..')) {
           return res.status(400).json({ error: 'Invalid filename.' });
         }
 
-        const wsDir = path.resolve(UPLOADS_ROOT, workspaceId);
-        if (!wsDir.startsWith(UPLOADS_ROOT + path.sep)) {
-          return res.status(400).json({ error: 'Invalid storage directory.' });
-        }
-        fs.mkdirSync(wsDir, { recursive: true });
+        const objectKey = `workspaces/${workspaceId}/${storedName}`;
+        const { mime } = getSafeMimeForExtension(safeBase);
+        const cloudFile = vaultBucket.file(objectKey);
 
-        const targetPath = path.resolve(wsDir, storedName);
-        if (!targetPath.startsWith(wsDir + path.sep)) {
-          return res.status(400).json({ error: 'Invalid target file path.' });
-        }
+        await cloudFile.save(body, {
+          resumable: false,
+          contentType: mime,
+          metadata: {
+            cacheControl: 'private, no-store',
+            metadata: {
+              workspaceId,
+              fileId,
+              ownerId: verified.uid,
+              originalName: safeBase,
+            },
+          },
+        });
 
-        fs.writeFileSync(targetPath, body);
         const downloadUrl = `/api/vault/files/${encodeURIComponent(workspaceId)}/${encodeURIComponent(storedName)}`;
-        res.json({
-          storagePath: `${workspaceId}/${storedName}`,
+        return res.json({
+          storagePath: objectKey,
           downloadUrl,
           size: body.length,
+          contentType: mime,
         });
       } catch (err) {
-        console.error('Vault upload error:', err);
-        res.status(500).json({ error: 'Failed to store uploaded file.' });
+        const classified = classifyStorageError(err);
+        console.error('Cloud vault upload error:', classified.reason, err instanceof Error ? err.message : err);
+        return res.status(classified.httpStatus).json({ error: classified.message, reason: classified.reason });
       }
     }
   );
@@ -277,9 +433,11 @@ async function startServer() {
     if (
       !SAFE_ID_RE.test(workspaceId) ||
       !SAFE_STORED_NAME_RE.test(storedName) ||
-      storedName.includes('..')
+      storedName.includes('..') ||
+      storedName.includes('/') ||
+      storedName.includes('\\')
     ) {
-      return res.status(400).send('Invalid file path.');
+      return res.status(400).json({ error: 'Invalid file path.' });
     }
 
     const member = await verifyWorkspaceMember(req.headers.authorization, workspaceId);
@@ -287,22 +445,42 @@ async function startServer() {
       return res.status(403).json({ error: 'Unauthorized workspace file access.' });
     }
 
-    const filePath = path.resolve(UPLOADS_ROOT, workspaceId, storedName);
-    if (!filePath.startsWith(UPLOADS_ROOT + path.sep) || !fs.existsSync(filePath)) {
-      return res.status(404).send('File not found.');
-    }
+    const objectKey = `workspaces/${workspaceId}/${storedName}`;
+    const cloudFile = vaultBucket.file(objectKey);
 
-    const { mime, inline } = getSafeMimeForExtension(storedName);
-    const displayName = storedName.replace(/^fil_[a-zA-Z0-9]+_/, '');
-    res.setHeader('Content-Type', mime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader(
-      'Content-Disposition',
-      `${inline ? 'inline' : 'attachment'}; filename="${displayName.replace(/"/g, '')}"`
-    );
-    res.sendFile(filePath);
+    try {
+      const [exists] = await cloudFile.exists();
+      if (!exists) {
+        return res.status(404).json({ error: 'File not found in cloud storage.' });
+      }
+
+      const { mime, inline } = getSafeMimeForExtension(storedName);
+      const displayName = storedName.replace(/^fil_[a-zA-Z0-9]+_/, '').replace(/["\r\n]/g, '');
+      res.setHeader('Content-Type', mime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader(
+        'Content-Disposition',
+        `${inline ? 'inline' : 'attachment'}; filename="${displayName || 'download'}"`
+      );
+
+      const readStream = cloudFile.createReadStream();
+      readStream.on('error', (streamErr) => {
+        const classified = classifyStorageError(streamErr);
+        console.error('Cloud vault read stream error:', classified.reason);
+        if (!res.headersSent) {
+          res.status(classified.httpStatus).json({ error: classified.message });
+        } else {
+          res.end();
+        }
+      });
+      readStream.pipe(res);
+    } catch (err) {
+      const classified = classifyStorageError(err);
+      console.error('Cloud vault download error:', classified.reason, err instanceof Error ? err.message : err);
+      return res.status(classified.httpStatus).json({ error: classified.message, reason: classified.reason });
+    }
   });
 
   app.delete('/api/vault/files/:workspaceId/:storedName', async (req: Request, res: Response) => {
@@ -311,7 +489,9 @@ async function startServer() {
     if (
       !SAFE_ID_RE.test(workspaceId) ||
       !SAFE_STORED_NAME_RE.test(storedName) ||
-      storedName.includes('..')
+      storedName.includes('..') ||
+      storedName.includes('/') ||
+      storedName.includes('\\')
     ) {
       return res.status(400).json({ error: 'Invalid file path.' });
     }
@@ -321,19 +501,49 @@ async function startServer() {
       return res.status(403).json({ error: 'Unauthorized file delete request.' });
     }
 
-    const filePath = path.resolve(UPLOADS_ROOT, workspaceId, storedName);
-    if (filePath.startsWith(UPLOADS_ROOT + path.sep) && fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
+    const objectKey = `workspaces/${workspaceId}/${storedName}`;
+    const cloudFile = vaultBucket.file(objectKey);
+
+    try {
+      // Match Firestore RBAC: owners & admins can delete any workspace file; editors can only delete their own uploads.
+      if (verified.role === 'editor') {
+        const fileIdMatch = storedName.match(/^(fil_[a-zA-Z0-9]+)_/);
+        const fileId = fileIdMatch ? fileIdMatch[1] : '';
+        if (fileId) {
+          const docOwnership = await fetchProjectFileOwner(workspaceId, fileId, verified.idToken);
+          if (docOwnership.exists && docOwnership.ownerId !== verified.uid) {
+            return res.status(403).json({ error: 'Editors can only delete files they uploaded.' });
+          }
+        }
+        try {
+          const [meta] = await cloudFile.getMetadata();
+          const metaOwner = meta?.metadata?.ownerId;
+          if (typeof metaOwner === 'string' && metaOwner && metaOwner !== verified.uid) {
+            return res.status(403).json({ error: 'Editors can only delete files they uploaded.' });
+          }
+        } catch (metaErr) {
+          const metaCode = (metaErr as { code?: number })?.code;
+          if (metaCode !== 404) {
+            throw metaErr;
+          }
+        }
+      }
+
+      await cloudFile.delete({ ignoreNotFound: true });
+      return res.json({ deleted: true });
+    } catch (err) {
+      const classified = classifyStorageError(err);
+      console.error('Cloud vault delete error:', classified.reason, err instanceof Error ? err.message : err);
+      return res.status(classified.httpStatus).json({ error: classified.message, reason: classified.reason });
     }
-    res.json({ deleted: true });
   });
 
   // ==================== GEMINI AI ROUTES ====================
 
   app.use('/api/ai', async (req: Request, res: Response, next: NextFunction) => {
     const authUser = await verifyFirebaseUser(req.headers.authorization);
-    if (!authUser) {
-      return res.status(401).json({ error: 'Sign in to NEXORA to use AI features.' });
+    if (!authUser || !authUser.emailVerified) {
+      return res.status(401).json({ error: 'Sign in with a verified NEXORA account to use AI features.' });
     }
     return next();
   });
@@ -640,7 +850,7 @@ async function startServer() {
     <p>GitHub connected. Returning to NEXORA...</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage({ type: 'NEXORA_GITHUB_AUTH_SUCCESS' }, '*');
+        window.opener.postMessage({ type: 'NEXORA_GITHUB_AUTH_SUCCESS' }, window.location.origin);
         window.close();
       } else {
         window.location.href = '/';
@@ -817,13 +1027,91 @@ async function startServer() {
     });
   });
 
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // ==================== VITE / STATIC SERVING ====================
 
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, ws: false, hmr: false },
       appType: 'spa',
     });
+
+    // Serve a WebSocket-free Vite client shim so CSS/HMR hooks work cleanly
+    // without attempting a blocked WebSocket connection behind the Cloud Run proxy.
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement("afterend", style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]').forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== "." && url[0] !== "/") return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return pathname + "?" + queryToInject + (search ? "&" + search.slice(1) : "") + (hash || "");
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');

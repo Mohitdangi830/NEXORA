@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
-import { ref, deleteObject } from 'firebase/storage';
 import {
   FolderPlus,
   Upload,
@@ -19,13 +18,29 @@ import {
   Edit2,
   X,
   ExternalLink,
+  AlertTriangle,
 } from 'lucide-react';
-import { db, storage, connectGoogleWorkspace, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, connectGoogleWorkspace, handleFirestoreError, OperationType } from '../lib/firebase';
 import { clampStr, logActivity, makeId, safeFileHref, sanitizeUrl } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 import type { ProjectFile } from '../types/nexora';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB limit
+const ALLOWED_VAULT_EXTENSIONS = new Set([
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.rtf',
+  '.txt', '.md', '.csv', '.tsv', '.json', '.yaml', '.yml', '.xml', '.toml', '.ini', '.log',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp', '.ico',
+  '.mp4', '.webm', '.mov', '.mp3', '.wav', '.ogg',
+  '.zip', '.tar', '.gz', '.tgz', '.7z', '.rar', '.fig', '.sketch', '.psd', '.ai', '.xd',
+  '.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs', '.java', '.kt', '.swift',
+  '.c', '.cpp', '.h', '.hpp', '.cs', '.rb', '.sql', '.css', '.scss', '.less', '.graphql',
+]);
+
+function isAllowedVaultFile(filename: string): boolean {
+  const dot = filename.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return ALLOWED_VAULT_EXTENSIONS.has(filename.slice(dot).toLowerCase());
+}
 
 interface DriveFileRow {
   id: string;
@@ -79,7 +94,40 @@ export const FileVault: React.FC = () => {
   const [driveLoading, setDriveLoading] = useState(false);
   const [driveError, setDriveError] = useState<string | null>(null);
 
+  // Cloud Storage bucket readiness notice (shown only when unprovisioned/unavailable)
+  const [storageWarning, setStorageWarning] = useState<{ bucket: string; message: string } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!user) return;
+    const checkCloudStorage = async () => {
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch('/api/vault/status', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as { ready?: boolean; bucket?: string; message?: string };
+        if (!active) return;
+        if (data.ready === false) {
+          setStorageWarning({
+            bucket: data.bucket || 'Firebase Cloud Storage',
+            message: data.message || 'Firebase Cloud Storage bucket is not provisioned yet.',
+          });
+        } else {
+          setStorageWarning(null);
+        }
+      } catch {
+        // Non-blocking check
+      }
+    };
+    checkCloudStorage();
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
   const totalBytes = useMemo(
     () => files.filter((f) => f.source === 'firebase').reduce((acc, f) => acc + (f.size || 0), 0),
@@ -126,6 +174,10 @@ export const FileVault: React.FC = () => {
     }
     if (file.size > MAX_UPLOAD_BYTES) {
       pushToast('File exceeds the 25 MB safety limit.', 'error');
+      return;
+    }
+    if (!isAllowedVaultFile(file.name)) {
+      pushToast('Unsupported or restricted file type. Upload documents, images, archives, or source files.', 'error');
       return;
     }
 
@@ -457,12 +509,15 @@ export const FileVault: React.FC = () => {
         if (!activeWorkspaceId || !user) return;
         if (f.source === 'firebase' && f.downloadUrl?.startsWith('/api/vault/files/')) {
           const idToken = await user.getIdToken();
-          await fetch(f.downloadUrl, {
+          const delRes = await fetch(f.downloadUrl, {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${idToken}` },
-          }).catch(() => {});
-        } else if (f.source === 'firebase' && f.storagePath) {
-          await deleteObject(ref(storage, f.storagePath)).catch(() => {});
+          });
+          if (!delRes.ok && delRes.status !== 404) {
+            const payload = await delRes.json().catch(() => ({}));
+            pushToast(payload.error || 'Could not delete file from cloud storage.', 'error');
+            return;
+          }
         }
         await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'projectFiles', f.id));
         await logActivity(activeWorkspaceId, user, 'removed file', 'file', f.name);
@@ -545,6 +600,16 @@ export const FileVault: React.FC = () => {
           </div>
         )}
       </div>
+
+      {storageWarning && (
+        <div className="p-4 rounded-lg border border-amber-500/40 bg-amber-500/10 flex items-start gap-3 text-xs text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">Cloud Storage Setup Required ({storageWarning.bucket})</p>
+            <p className="opacity-90">{storageWarning.message}</p>
+          </div>
+        </div>
+      )}
 
       {/* Drag & Drop Zone + Storage Usage */}
       {canEdit && (
@@ -958,6 +1023,12 @@ export const FileVault: React.FC = () => {
                 alt={previewFile.name}
                 referrerPolicy="no-referrer"
                 className="max-h-[65vh] mx-auto rounded object-contain"
+              />
+            ) : (previewFile.mimeType === 'application/pdf' || /\.pdf$/i.test(previewFile.name)) && previewBlobUrl ? (
+              <iframe
+                src={previewBlobUrl}
+                title={previewFile.name}
+                className="w-full h-[65vh] rounded border border-neutral-200 dark:border-[#222633] bg-white"
               />
             ) : previewText !== null ? (
               <pre className="max-h-[60vh] overflow-auto p-4 rounded-md bg-neutral-50 dark:bg-[#0B0D11] border border-neutral-200 dark:border-[#222633] text-xs font-mono text-neutral-800 dark:text-neutral-200 whitespace-pre-wrap break-words">

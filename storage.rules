@@ -1,0 +1,21 @@
+rules_version = '2';
+
+// NEXORA — Production Firebase Cloud Storage Security Rules
+//
+// Why direct client access is denied:
+// NEXORA stores workspace memberships and role-based access control (RBAC)
+// inside a named Cloud Firestore database (`ai-studio-05774744-7e56-4b01-bf77-735df849506a`).
+// Firebase Storage cross-service rules (`firestore.exists` / `firestore.get`)
+// can only query the `(default)` Firestore database and cannot read named databases.
+//
+// To prevent cross-workspace access and enforce verified role permissions
+// (owner / admin / editor / viewer), all NEXORA Vault reads, uploads, and
+// deletions are authenticated and authorized server-side via `/api/vault/*`
+// before accessing this bucket.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
