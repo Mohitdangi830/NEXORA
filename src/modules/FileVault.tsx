@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { put as putClientBlob } from '@vercel/blob/client';
 import {
   FolderPlus,
   Upload,
@@ -96,6 +97,7 @@ export const FileVault: React.FC = () => {
 
   // Cloud Storage bucket readiness notice (shown only when unprovisioned/unavailable)
   const [storageWarning, setStorageWarning] = useState<{ bucket: string; message: string } | null>(null);
+  const [directBlobUpload, setDirectBlobUpload] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -109,12 +111,18 @@ export const FileVault: React.FC = () => {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (!res.ok || !active) return;
-        const data = (await res.json()) as { ready?: boolean; bucket?: string; message?: string };
+        const data = (await res.json()) as {
+          ready?: boolean;
+          directUpload?: boolean;
+          bucket?: string;
+          message?: string;
+        };
         if (!active) return;
+        setDirectBlobUpload(Boolean(data.directUpload));
         if (data.ready === false) {
           setStorageWarning({
-            bucket: data.bucket || 'Firebase Cloud Storage',
-            message: data.message || 'Firebase Cloud Storage bucket is not provisioned yet.',
+            bucket: data.bucket || 'Cloud Storage',
+            message: data.message || 'Cloud storage is not configured yet.',
           });
         } else {
           setStorageWarning(null);
@@ -192,39 +200,85 @@ export const FileVault: React.FC = () => {
 
     try {
       const idToken = await user.getIdToken();
-      const uploadResult = await new Promise<{ storagePath: string; downloadUrl: string; size: number }>(
-        (resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open('POST', '/api/vault/upload');
-          xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
-          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-          xhr.setRequestHeader('X-Workspace-Id', activeWorkspaceId);
-          xhr.setRequestHeader('X-File-Id', fileId);
-          xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      let uploadResult: { storagePath: string; downloadUrl: string; size: number };
 
-          xhr.upload.onprogress = (ev) => {
-            if (ev.lengthComputable && ev.total > 0) {
+      if (directBlobUpload) {
+        const tokenRes = await fetch('/api/vault/upload-token', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            workspaceId: activeWorkspaceId,
+            fileId,
+            fileName: file.name,
+            fileSize: file.size,
+          }),
+        });
+        const tokenPayload = (await tokenRes.json().catch(() => ({}))) as {
+          clientToken?: string;
+          storagePath?: string;
+          downloadUrl?: string;
+          contentType?: string;
+          error?: string;
+        };
+        if (!tokenRes.ok || !tokenPayload.clientToken || !tokenPayload.storagePath || !tokenPayload.downloadUrl) {
+          throw new Error(tokenPayload.error || `Upload authorization failed (${tokenRes.status}).`);
+        }
+
+        await putClientBlob(tokenPayload.storagePath, file, {
+          access: 'private',
+          token: tokenPayload.clientToken,
+          contentType: tokenPayload.contentType || 'application/octet-stream',
+          multipart: file.size > 4 * 1024 * 1024,
+          onUploadProgress: (ev) => {
+            if (ev.total > 0) {
               setUploadProgress(Math.max(5, Math.min(95, Math.round((ev.loaded / ev.total) * 100))));
             }
-          };
+          },
+        });
 
-          xhr.onload = () => {
-            try {
-              const payload = JSON.parse(xhr.responseText || '{}');
-              if (xhr.status >= 200 && xhr.status < 300 && payload.downloadUrl) {
-                resolve(payload);
-              } else {
-                reject(new Error(payload.error || `Upload failed (${xhr.status}).`));
+        uploadResult = {
+          storagePath: tokenPayload.storagePath,
+          downloadUrl: tokenPayload.downloadUrl,
+          size: file.size,
+        };
+      } else {
+        uploadResult = await new Promise<{ storagePath: string; downloadUrl: string; size: number }>(
+          (resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', '/api/vault/upload');
+            xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.setRequestHeader('X-Workspace-Id', activeWorkspaceId);
+            xhr.setRequestHeader('X-File-Id', fileId);
+            xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable && ev.total > 0) {
+                setUploadProgress(Math.max(5, Math.min(95, Math.round((ev.loaded / ev.total) * 100))));
               }
-            } catch {
-              reject(new Error(`Upload failed (${xhr.status}).`));
-            }
-          };
+            };
 
-          xhr.onerror = () => reject(new Error('Network error during file upload.'));
-          xhr.send(file);
-        }
-      );
+            xhr.onload = () => {
+              try {
+                const payload = JSON.parse(xhr.responseText || '{}');
+                if (xhr.status >= 200 && xhr.status < 300 && payload.downloadUrl) {
+                  resolve(payload);
+                } else {
+                  reject(new Error(payload.error || `Upload failed (${xhr.status}).`));
+                }
+              } catch {
+                reject(new Error(`Upload failed (${xhr.status}).`));
+              }
+            };
+
+            xhr.onerror = () => reject(new Error('Network error during file upload.'));
+            xhr.send(file);
+          }
+        );
+      }
 
       setUploadProgress(100);
       await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'projectFiles', fileId), {
