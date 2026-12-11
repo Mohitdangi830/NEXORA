@@ -37,6 +37,7 @@ import {
   logActivity,
   makeId,
   sanitizeUrl,
+  toLocalDateIso,
   triggerWorkspaceAutomations,
 } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
@@ -92,7 +93,7 @@ export const ProjectVault: React.FC = () => {
   const [techRaw, setTechRaw] = useState('');
   const [status, setStatus] = useState<ProjectStatus>('Planning');
   const [priority, setPriority] = useState<PriorityLevel>('Medium');
-  const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [startDate, setStartDate] = useState(() => toLocalDateIso());
   const [targetDeadline, setTargetDeadline] = useState('');
   const [githubUrl, setGithubUrl] = useState('');
   const [deploymentUrl, setDeploymentUrl] = useState('');
@@ -129,9 +130,15 @@ export const ProjectVault: React.FC = () => {
       where('projectId', '==', selectedProjectId),
       limit(40)
     );
-    return onSnapshot(q, (snap) => {
-      setMilestones(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ProjectMilestone, 'id'>) })));
-    });
+    return onSnapshot(
+      q,
+      (snap) => {
+        setMilestones(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ProjectMilestone, 'id'>) })));
+      },
+      (err) => {
+        console.warn('Milestones listener error:', err.message);
+      }
+    );
   }, [activeWorkspaceId, selectedProjectId]);
 
   // Fetch GitHub repo telemetry when project has a githubUrl
@@ -173,7 +180,7 @@ export const ProjectVault: React.FC = () => {
     setTechRaw('');
     setStatus('Planning');
     setPriority('Medium');
-    setStartDate(new Date().toISOString().slice(0, 10));
+    setStartDate(toLocalDateIso());
     setTargetDeadline('');
     setGithubUrl('');
     setDeploymentUrl('');
@@ -229,7 +236,7 @@ export const ProjectVault: React.FC = () => {
           memberIds: assignedIds,
           startDate: clampStr(startDate, 40),
           targetDeadline: clampStr(targetDeadline, 40),
-          completionDate: status === 'Completed' ? new Date().toISOString().slice(0, 10) : editingProject.completionDate || '',
+          completionDate: status === 'Completed' ? toLocalDateIso() : editingProject.completionDate || '',
           status,
           priority,
           githubUrl: sanitizeUrl(githubUrl),
@@ -262,7 +269,7 @@ export const ProjectVault: React.FC = () => {
           memberIds: assignedIds,
           startDate: clampStr(startDate, 40),
           targetDeadline: clampStr(targetDeadline, 40),
-          completionDate: status === 'Completed' ? new Date().toISOString().slice(0, 10) : '',
+          completionDate: status === 'Completed' ? toLocalDateIso() : '',
           status,
           priority,
           githubUrl: sanitizeUrl(githubUrl),
@@ -472,31 +479,31 @@ export const ProjectVault: React.FC = () => {
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-xs">
-                  {selectedProject.githubUrl && (
+                  {sanitizeUrl(selectedProject.githubUrl) && (
                     <a
-                      href={selectedProject.githubUrl}
+                      href={sanitizeUrl(selectedProject.githubUrl)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-300 dark:border-[#2B3140] text-neutral-800 dark:text-neutral-200 hover:border-[var(--accent)]"
                     >
                       <Github className="w-3.5 h-3.5" /> Repository
                     </a>
                   )}
-                  {selectedProject.deploymentUrl && (
+                  {sanitizeUrl(selectedProject.deploymentUrl) && (
                     <a
-                      href={selectedProject.deploymentUrl}
+                      href={sanitizeUrl(selectedProject.deploymentUrl)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-300 dark:border-[#2B3140] text-neutral-800 dark:text-neutral-200 hover:border-[var(--accent)]"
                     >
                       <ExternalLink className="w-3.5 h-3.5" /> Live Deployment
                     </a>
                   )}
-                  {selectedProject.docsUrl && (
+                  {sanitizeUrl(selectedProject.docsUrl) && (
                     <a
-                      href={selectedProject.docsUrl}
+                      href={sanitizeUrl(selectedProject.docsUrl)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-neutral-300 dark:border-[#2B3140] text-neutral-800 dark:text-neutral-200 hover:border-[var(--accent)]"
                     >
                       <BookOpen className="w-3.5 h-3.5" /> Documentation
@@ -618,11 +625,11 @@ export const ProjectVault: React.FC = () => {
                         <Star className="w-3 h-3" /> {repoInfo.stars}
                       </span>
                       <span>·</span>
-                      <a href={repoInfo.issuesUrl} target="_blank" rel="noreferrer" className="text-[var(--accent)] hover:underline">
+                      <a href={sanitizeUrl(repoInfo.issuesUrl) || '#'} target="_blank" rel="noopener noreferrer" className="text-[var(--accent)] hover:underline">
                         {repoInfo.openIssues} Issues
                       </a>
                       <span>·</span>
-                      <a href={repoInfo.pullsUrl} target="_blank" rel="noreferrer" className="text-[var(--accent)] hover:underline">
+                      <a href={sanitizeUrl(repoInfo.pullsUrl) || '#'} target="_blank" rel="noopener noreferrer" className="text-[var(--accent)] hover:underline">
                         Pull Requests
                       </a>
                     </div>
@@ -632,9 +639,9 @@ export const ProjectVault: React.FC = () => {
                           <div key={c.sha} className="py-2 flex items-center justify-between gap-3 text-xs">
                             <div className="min-w-0">
                               <a
-                                href={c.url}
+                                href={sanitizeUrl(c.url) || '#'}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className="font-medium text-neutral-900 dark:text-white hover:text-[var(--accent)] truncate block"
                               >
                                 {c.message}

@@ -266,7 +266,8 @@ service cloud.firestore {
       return data.keys().hasAll(['workspaceId', 'name', 'category', 'mode', 'status', 'createdBy', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'workspaceId', 'name', 'category', 'organizer', 'description', 'website',
-          'registrationUrl', 'deadline', 'eventDates', 'location', 'mode',
+          'registrationUrl', 'deadline', 'eventDates', 'location', 'country', 'state',
+          'city', 'latitude', 'longitude', 'mode',
           'eligibility', 'teamSize', 'prizeDetails', 'skills', 'prepNotes',
           'status', 'assignedMemberIds', 'createdBy', 'createdAt', 'updatedAt'
         ])
@@ -280,6 +281,11 @@ service cloud.firestore {
         && isOptStr(data, 'deadline', 40)
         && isOptStr(data, 'eventDates', 80)
         && isOptStr(data, 'location', 160)
+        && isOptStr(data, 'country', 80)
+        && isOptStr(data, 'state', 80)
+        && isOptStr(data, 'city', 80)
+        && (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90))
+        && (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180))
         && (data.mode in ['Online', 'Offline', 'Hybrid'])
         && isOptStr(data, 'eligibility', 300)
         && isOptStr(data, 'teamSize', 60)
@@ -761,7 +767,8 @@ service cloud.firestore {
             isGlobalAdmin() ||
             (canEditWorkspace(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'category', 'organizer', 'description', 'website', 'registrationUrl',
-              'deadline', 'eventDates', 'location', 'mode', 'eligibility', 'teamSize',
+              'deadline', 'eventDates', 'location', 'country', 'state', 'city',
+              'latitude', 'longitude', 'mode', 'eligibility', 'teamSize',
               'prizeDetails', 'skills', 'prepNotes', 'status', 'assignedMemberIds', 'updatedAt'
             ]))
           );

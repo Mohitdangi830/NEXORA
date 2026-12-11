@@ -7,6 +7,7 @@ import {
   createUserWithEmailAndPassword,
   updateProfile,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signOut as firebaseSignOut,
   type User,
 } from 'firebase/auth';
@@ -84,6 +85,10 @@ export async function signUpWithEmail(email: string, password: string, displayNa
   }
   await sendEmailVerification(cred.user).catch(() => {});
   return cred.user;
+}
+
+export async function resetPasswordWithEmail(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
 }
 
 export async function logoutUser(): Promise<void> {

@@ -44,6 +44,25 @@ export function sanitizeUrl(url: string | undefined | null): string {
   return '';
 }
 
+export function toLocalDateIso(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function toLocalRemindAt(dateStr?: string | null, defaultTime = '09:00'): string {
+  const clean = (dateStr ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(clean)) {
+    return clean.slice(0, 16);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return `${clean}T${defaultTime}`;
+  }
+  const tomorrow = new Date(Date.now() + 86400000);
+  return `${toLocalDateIso(tomorrow)}T${defaultTime}`;
+}
+
 export function safeFileHref(url: string | undefined | null): string {
   const trimmed = (url ?? '').trim();
   if (
@@ -309,7 +328,7 @@ export async function triggerWorkspaceAutomations(
   workspaceId: string,
   user: User,
   triggerName: string,
-  context: { title: string; relatedTab?: string; dueDate?: string }
+  context: { title: string; relatedTab?: string; dueDate?: string; onlyRuleId?: string }
 ): Promise<void> {
   try {
     const rulesQ = query(
@@ -321,12 +340,12 @@ export async function triggerWorkspaceAutomations(
     const snap = await getDocs(rulesQ);
     const matching = snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<AutomationRule, 'id'>) }))
-      .filter((r) => r.trigger === triggerName);
+      .filter((r) => r.trigger === triggerName && (!context.onlyRuleId || r.id === context.onlyRuleId));
 
     for (const rule of matching) {
       if (rule.action === 'create_reminder') {
         const remId = makeId('rem');
-        const remindDate = context.dueDate || new Date(Date.now() + 86400000).toISOString().slice(0, 16);
+        const remindDate = toLocalRemindAt(context.dueDate);
         await setDoc(doc(db, 'workspaces', workspaceId, 'reminders', remId), {
           workspaceId,
           title: clampStr(`[Auto] Follow up: ${context.title}`, 180),
@@ -356,7 +375,7 @@ export async function triggerWorkspaceAutomations(
           taskType: 'Follow-up',
           assignedTo: user.uid,
           assignedToName: clampStr(user.displayName || user.email || 'Member', 120),
-          dueDate: context.dueDate || new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
+          dueDate: context.dueDate || toLocalDateIso(new Date(Date.now() + 3 * 86400000)),
           priority: 'Medium',
           status: 'Todo',
           createdBy: user.uid,
@@ -404,7 +423,7 @@ export async function convertIdeaToProject(
     ownerId: user.uid,
     ownerName,
     memberIds: (options.memberIds && options.memberIds.length > 0 ? options.memberIds : [user.uid]).slice(0, 20),
-    startDate: new Date().toISOString().slice(0, 10),
+    startDate: toLocalDateIso(),
     targetDeadline: clampStr(options.targetDeadline || '', 40),
     status: 'Planning',
     priority: idea.priority || 'Medium',

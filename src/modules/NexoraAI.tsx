@@ -11,10 +11,13 @@ import {
   deleteDoc,
   serverTimestamp,
 } from 'firebase/firestore';
-import { Sparkles, Send, Plus, MessageSquare, Trash2 } from 'lucide-react';
+import { Sparkles, Send, Plus, MessageSquare, Trash2, Bot, FileSearch, BookOpen } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { clampStr, makeId } from '../lib/workspaceService';
+import { clampStr, makeId, toLocalDateIso } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
+import { GeminiChatbotPanel } from '../components/ai/GeminiChatbotPanel';
+import { DocumentAnalyzerPanel } from '../components/ai/DocumentAnalyzerPanel';
+import { DeepResearchPanel } from '../components/ai/DeepResearchPanel';
 import type { AiChatMessage, AiConversation } from '../types/nexora';
 
 const CONTEXT_MODES = ['Workspace General', 'Projects', 'Ideas & MVP', 'Hackathons', 'Productivity', 'Team'] as const;
@@ -63,6 +66,7 @@ export const NexoraAI: React.FC = () => {
     requestConfirm,
   } = useNexora();
 
+  const [aiTab, setAiTab] = useState<'workspace' | 'chatbot' | 'docs' | 'research'>('workspace');
   const [contextMode, setContextMode] = useState<(typeof CONTEXT_MODES)[number]>('Workspace General');
   const [conversations, setConversations] = useState<AiConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -71,6 +75,9 @@ export const NexoraAI: React.FC = () => {
   const [thinking, setThinking] = useState(false);
 
   useEffect(() => {
+    setConversations([]);
+    setActiveConvId(null);
+    setMessages([]);
     if (!activeWorkspaceId || !user) return;
     const q = query(
       collection(db, 'workspaces', activeWorkspaceId, 'aiConversations'),
@@ -78,17 +85,23 @@ export const NexoraAI: React.FC = () => {
       where('ownerId', '==', user.uid),
       limit(20)
     );
-    return onSnapshot(q, (snap) => {
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<AiConversation, 'id'>) }))
-        .sort((a, b) => (b.updatedAt?.seconds ?? 0) - (a.updatedAt?.seconds ?? 0));
-      setConversations(list);
-    });
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<AiConversation, 'id'>) }))
+          .sort((a, b) => (b.updatedAt?.seconds ?? 0) - (a.updatedAt?.seconds ?? 0));
+        setConversations(list);
+      },
+      (err) => {
+        console.warn('AI conversations listener error:', err.message);
+      }
+    );
   }, [activeWorkspaceId, user]);
 
   // Grounded workspace snapshot strictly from authorized client records
   const workspaceSnapshotText = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toLocalDateIso();
     const lines: string[] = [
       `Workspace: ${workspace?.name || 'NEXORA'} | Today: ${today}`,
       `Projects (${projects.length}): ${projects.slice(0, 12).map((p) => `${p.name} [${p.status}, ${p.progress}%, due ${p.targetDeadline || 'none'}]`).join('; ') || 'None'}`,
@@ -132,6 +145,8 @@ export const NexoraAI: React.FC = () => {
       });
       const data = await res.json();
       if (!res.ok) {
+        setMessages(messages);
+        setInput(clean);
         pushToast(data.error || 'NEXORA AI request failed.', 'error');
         return;
       }
@@ -164,6 +179,8 @@ export const NexoraAI: React.FC = () => {
         }).catch(() => {});
       }
     } catch {
+      setMessages(messages);
+      setInput(clean);
       pushToast('Network error connecting to NEXORA AI.', 'error');
     } finally {
       setThinking(false);
@@ -182,18 +199,57 @@ export const NexoraAI: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveConvId(null);
-            setMessages([]);
-          }}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border border-neutral-300 dark:border-[#262C3C] bg-white dark:bg-[#12151C] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" /> New Thread
-        </button>
+        {aiTab === 'workspace' && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveConvId(null);
+              setMessages([]);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border border-neutral-300 dark:border-[#262C3C] bg-white dark:bg-[#12151C] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" /> New Thread
+          </button>
+        )}
       </div>
 
+      {/* AI Capability Switcher */}
+      <div className="flex flex-wrap items-center gap-1.5 pb-4 border-b border-neutral-200 dark:border-[#222633]">
+        {(
+          [
+            { id: 'workspace', label: 'Workspace Assistant', icon: Sparkles },
+            { id: 'chatbot', label: 'Gemini Chatbot · Search & Maps', icon: Bot },
+            { id: 'docs', label: 'Analyze Docs & Files', icon: FileSearch },
+            { id: 'research', label: 'Deep Research', icon: BookOpen },
+          ] as const
+        ).map((tabItem) => {
+          const Icon = tabItem.icon;
+          const active = aiTab === tabItem.id;
+          return (
+            <button
+              key={tabItem.id}
+              type="button"
+              onClick={() => setAiTab(tabItem.id)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border cursor-pointer transition-colors whitespace-nowrap ${
+                active
+                  ? 'border-[var(--accent)] bg-[var(--accent-muted)] text-neutral-900 dark:text-white'
+                  : 'border-neutral-200 dark:border-[#222633] bg-white dark:bg-[#12151C] text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tabItem.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {aiTab === 'chatbot' ? (
+        <GeminiChatbotPanel />
+      ) : aiTab === 'docs' ? (
+        <DocumentAnalyzerPanel />
+      ) : aiTab === 'research' ? (
+        <DeepResearchPanel />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Saved Threads Rail */}
         <aside className="lg:col-span-3 space-y-4">
@@ -339,6 +395,7 @@ export const NexoraAI: React.FC = () => {
           </form>
         </div>
       </div>
+      )}
     </div>
   );
 };

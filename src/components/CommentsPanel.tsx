@@ -29,6 +29,7 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({ targetType, target
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
+    setComments([]);
     if (!activeWorkspaceId || !targetId) return;
     const q = query(
       collection(db, 'workspaces', activeWorkspaceId, 'comments'),
@@ -37,12 +38,18 @@ export const CommentsPanel: React.FC<CommentsPanelProps> = ({ targetType, target
       where('targetId', '==', targetId),
       limit(50)
     );
-    const unsub = onSnapshot(q, (snap) => {
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<CommentItem, 'id'>) }))
-        .sort((a, b) => (a.createdAt?.seconds ?? 0) - (b.createdAt?.seconds ?? 0));
-      setComments(list);
-    });
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<CommentItem, 'id'>) }))
+          .sort((a, b) => (a.createdAt?.seconds ?? 0) - (b.createdAt?.seconds ?? 0));
+        setComments(list);
+      },
+      (err) => {
+        console.warn('Comments listener error:', err.message);
+      }
+    );
     return unsub;
   }, [activeWorkspaceId, targetType, targetId]);
 

@@ -415,7 +415,7 @@ export const FileVault: React.FC = () => {
         folderId: currentFolderId,
         projectId: projectFilter !== 'all' ? projectFilter : '',
         mimeType: clampStr(df.mimeType || 'application/vnd.google-apps.file', 120),
-        size: Number(df.size || 0),
+        size: Math.min(52428800, Math.max(0, Number(df.size || 0))),
         storagePath: '',
         downloadUrl: sanitizeUrl(df.webViewLink || `https://drive.google.com/file/d/${df.id}/view`),
         source: 'google_drive',
@@ -537,7 +537,7 @@ export const FileVault: React.FC = () => {
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeWorkspaceId || !renameTarget || !renameValue.trim()) return;
+    if (!activeWorkspaceId || !canEdit || !renameTarget || !renameValue.trim()) return;
     try {
       await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'projectFiles', renameTarget.id), {
         name: clampStr(renameValue, 200),
@@ -861,11 +861,12 @@ export const FileVault: React.FC = () => {
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"
+                          disabled={!canEdit}
                           onClick={() => toggleStar(f)}
-                          className={`p-1.5 rounded hover:bg-neutral-200/70 dark:hover:bg-[#222736] cursor-pointer ${
+                          className={`p-1.5 rounded hover:bg-neutral-200/70 dark:hover:bg-[#222736] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                             f.starred ? 'text-amber-400' : 'text-neutral-400'
                           }`}
-                          title="Star file"
+                          title={canEdit ? 'Star file' : 'View only'}
                         >
                           <Star className="w-3.5 h-3.5" fill={f.starred ? 'currentColor' : 'none'} />
                         </button>

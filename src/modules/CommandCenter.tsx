@@ -15,6 +15,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useNexora } from '../context/NexoraContext';
+import { toLocalDateIso } from '../lib/workspaceService';
 
 type WidgetKey =
   | 'today'
@@ -87,7 +88,7 @@ export const CommandCenter: React.FC = () => {
     persistWidgets(widgets.map((w) => (w.key === key ? { ...w, visible: !w.visible } : w)));
   };
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = toLocalDateIso();
 
   const metrics = useMemo(() => {
     const activeProjects = projects.filter((p) => ['Planning', 'Development', 'Testing'].includes(p.status));

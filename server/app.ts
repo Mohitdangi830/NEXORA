@@ -11,6 +11,25 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { Storage } from '@google-cloud/storage';
 import { put as putBlob, get as getBlob, del as delBlob, list as listBlobs } from '@vercel/blob';
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client';
+import { composeLocationDisplay, extractLocationParts, resolveCoords } from '../shared/geo.ts';
+import { requireFirebaseAuth, type AuthenticatedRequest } from '../src/middleware/auth.ts';
+import { isSqlConfigured } from '../src/db/index.ts';
+import {
+  getOrCreateSqlUser,
+  listChatSessions,
+  getChatSessionWithMessages,
+  createChatSession,
+  updateChatSessionMeta,
+  appendChatMessages,
+  deleteChatSession,
+  createDeepResearchJob,
+  listDeepResearchJobs,
+  getDeepResearchJobByInteractionId,
+  updateDeepResearchJob,
+  createDocumentAnalysis,
+  listDocumentAnalyses,
+  deleteDocumentAnalysis,
+} from '../src/db/aiStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -280,6 +299,11 @@ const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function apiRateLimit(req: Request, res: Response, next: NextFunction) {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
+  if (rateBuckets.size > 1000) {
+    for (const [key, entry] of rateBuckets) {
+      if (now > entry.resetAt) rateBuckets.delete(key);
+    }
+  }
   const bucket = rateBuckets.get(ip);
   if (!bucket || now > bucket.resetAt) {
     rateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
@@ -290,6 +314,21 @@ function apiRateLimit(req: Request, res: Response, next: NextFunction) {
   }
   bucket.count += 1;
   return next();
+}
+
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return fallback;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -309,16 +348,23 @@ function getGeminiClient(): GoogleGenAI {
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes('billing') || lower.includes('paid') || lower.includes('tier')) {
+    return {
+      status: 403,
+      message: 'This model or agent requires a billing-enabled Gemini API key. Select a paid key in Settings > Secrets, or switch to Gemini 4 Hydrogen / 3.5 Flash Lite.',
+    };
+  }
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
     return {
       status: 403,
-      message: 'Gemini API access denied. Check your GEMINI_API_KEY environment variable.',
+      message: 'Gemini API access denied. Check your GEMINI_API_KEY (or select a paid key in Settings > Secrets for paid-tier models).',
     };
   }
   if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
     return {
       status: 429,
-      message: 'Gemini API quota temporarily reached. Please retry shortly.',
+      message: 'Gemini API quota temporarily reached. Please retry shortly or switch to a free-tier model.',
     };
   }
   return { status: 500, message: msg || 'Gemini request failed.' };
@@ -382,7 +428,14 @@ export function createApiApp(): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(cookieParser());
-  app.use(express.json({ limit: '2mb' }));
+  const standardJsonParser = express.json({ limit: '2mb' });
+  const docJsonParser = express.json({ limit: '24mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/ai/analyze-doc') {
+      return docJsonParser(req, res, next);
+    }
+    return standardJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -772,13 +825,7 @@ export function createApiApp(): express.Express {
 
   // ==================== GEMINI AI ROUTES ====================
 
-  app.use('/api/ai', async (req: Request, res: Response, next: NextFunction) => {
-    const authUser = await verifyFirebaseUser(req.headers.authorization);
-    if (!authUser || !authUser.emailVerified) {
-      return res.status(401).json({ error: 'Sign in with a verified NEXORA account to use AI features.' });
-    }
-    return next();
-  });
+  app.use('/api/ai', requireFirebaseAuth);
 
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
     try {
@@ -891,7 +938,7 @@ export function createApiApp(): express.Express {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatGeminiError(err);
@@ -954,7 +1001,7 @@ export function createApiApp(): express.Express {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatGeminiError(err);
@@ -997,11 +1044,751 @@ export function createApiApp(): express.Express {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
+    }
+  });
+
+  // ==================== MULTI-TURN GEMINI CHATBOT + SEARCH & MAPS GROUNDING (CLOUD SQL) ====================
+
+  const ALLOWED_CHATBOT_MODELS = new Set([
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+  ]);
+
+  const ALLOWED_DOC_MIMES = new Set([
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/plain',
+    'text/csv',
+  ]);
+
+  interface GroundingSourcesPayload {
+    web: Array<{ title: string; uri: string }>;
+    maps: Array<{
+      title: string;
+      uri: string;
+      reviewSnippets: Array<{ text: string; uri: string }>;
+    }>;
+  }
+
+  function extractGroundingSources(response: any): GroundingSourcesPayload {
+    const web: GroundingSourcesPayload['web'] = [];
+    const maps: GroundingSourcesPayload['maps'] = [];
+    const seenWeb = new Set<string>();
+    const seenMaps = new Set<string>();
+
+    const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+    if (Array.isArray(chunks)) {
+      for (const chunk of chunks) {
+        if (chunk?.web?.uri && typeof chunk.web.uri === 'string') {
+          const uri = chunk.web.uri.trim();
+          if (/^https?:\/\//i.test(uri) && !seenWeb.has(uri)) {
+            seenWeb.add(uri);
+            web.push({
+              title: typeof chunk.web.title === 'string' && chunk.web.title.trim() ? chunk.web.title.trim() : uri,
+              uri,
+            });
+          }
+        }
+        if (chunk?.maps?.uri && typeof chunk.maps.uri === 'string') {
+          const uri = chunk.maps.uri.trim();
+          if (/^https?:\/\//i.test(uri) && !seenMaps.has(uri)) {
+            seenMaps.add(uri);
+            const reviewSnippets: Array<{ text: string; uri: string }> = [];
+            const snippets = chunk.maps.placeAnswerSources?.reviewSnippets;
+            if (Array.isArray(snippets)) {
+              for (const s of snippets) {
+                const sUri = typeof s?.googleMapsUri === 'string' ? s.googleMapsUri.trim() : '';
+                const sText = typeof s?.content === 'string' ? s.content.trim() : typeof s?.text === 'string' ? s.text.trim() : '';
+                if (sUri && /^https?:\/\//i.test(sUri)) {
+                  reviewSnippets.push({ text: sText || 'View review on Google Maps', uri: sUri });
+                }
+              }
+            }
+            maps.push({
+              title: typeof chunk.maps.title === 'string' && chunk.maps.title.trim() ? chunk.maps.title.trim() : 'Google Maps Place',
+              uri,
+              reviewSnippets,
+            });
+          }
+        }
+      }
+    }
+
+    return { web, maps };
+  }
+
+  function parseDeepResearchInteraction(interaction: any) {
+    const rawSteps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+    const steps: Array<{
+      type: string;
+      text?: string;
+      queries?: string[];
+      urls?: string[];
+    }> = [];
+    const modelOutputParts: string[] = [];
+    const citationSet = new Set<string>();
+
+    for (const step of rawSteps) {
+      if (!step || typeof step !== 'object') continue;
+      if (step.type === 'thought') {
+        const thoughtText = Array.isArray(step.summary)
+          ? step.summary
+              .map((c: any) => (typeof c?.text === 'string' ? c.text : ''))
+              .filter(Boolean)
+              .join('')
+          : typeof step.summary === 'string'
+            ? step.summary
+            : '';
+        if (thoughtText.trim()) {
+          steps.push({ type: 'thought', text: thoughtText.trim() });
+        }
+      } else if (step.type === 'google_search_call') {
+        const queries = Array.isArray(step.arguments?.queries)
+          ? step.arguments.queries.filter((q: unknown): q is string => typeof q === 'string' && q.trim().length > 0)
+          : [];
+        if (queries.length > 0) {
+          steps.push({ type: 'google_search_call', queries });
+        }
+      } else if (step.type === 'url_context_call') {
+        const urls = Array.isArray(step.arguments?.urls)
+          ? step.arguments.urls.filter((u: unknown): u is string => typeof u === 'string' && /^https?:\/\//i.test(u))
+          : [];
+        if (urls.length > 0) {
+          for (const u of urls) citationSet.add(u);
+          steps.push({ type: 'url_context_call', urls });
+        }
+      } else if (step.type === 'model_output') {
+        if (Array.isArray(step.content)) {
+          const text = step.content
+            .map((part: any) => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+            .filter(Boolean)
+            .join('');
+          if (text.trim()) modelOutputParts.push(text.trim());
+        } else if (typeof step.content === 'string' && step.content.trim()) {
+          modelOutputParts.push(step.content.trim());
+        } else if (typeof step.text === 'string' && step.text.trim()) {
+          modelOutputParts.push(step.text.trim());
+        }
+      }
+    }
+
+    let reportMarkdown = modelOutputParts.join('\n\n').trim();
+    if (!reportMarkdown && Array.isArray(interaction?.outputs) && interaction.outputs.length > 0) {
+      const outputTexts = interaction.outputs
+        .map((o: any) => (typeof o?.text === 'string' ? o.text.trim() : ''))
+        .filter(Boolean);
+      reportMarkdown = outputTexts.join('\n\n');
+    }
+
+    // Extract markdown/raw URLs from final report for quick citation links
+    if (reportMarkdown) {
+      const matches = reportMarkdown.match(/https?:\/\/[^\s)\]>"]+/g) || [];
+      for (const m of matches.slice(0, 40)) {
+        const cleaned = m.replace(/[.,;]+$/, '');
+        if (/^https?:\/\//i.test(cleaned)) citationSet.add(cleaned);
+      }
+    }
+
+    const status = typeof interaction?.status === 'string' ? interaction.status : 'in_progress';
+    const errorMessage =
+      typeof interaction?.error === 'string'
+        ? interaction.error
+        : typeof interaction?.error?.message === 'string'
+          ? interaction.error.message
+          : null;
+
+    return {
+      status,
+      steps,
+      reportMarkdown,
+      citations: Array.from(citationSet).slice(0, 30),
+      errorMessage,
+    };
+  }
+
+  app.get('/api/ai/sql-sessions', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+      if (!SAFE_ID_RE.test(workspaceId)) {
+        return res.status(400).json({ error: 'Valid workspaceId is required.' });
+      }
+      if (!isSqlConfigured() || !req.user) {
+        return res.json({ sessions: [] });
+      }
+      const sqlUser = await getOrCreateSqlUser({
+        uid: req.user.uid,
+        email: req.user.email,
+        displayName: req.user.name,
+      });
+      const sessions = await listChatSessions(sqlUser.id, workspaceId);
+      return res.json({ sessions });
+    } catch (err) {
+      console.error('Error listing SQL chat sessions:', err);
+      return res.status(500).json({ error: 'Unable to load saved chat sessions.' });
+    }
+  });
+
+  app.get('/api/ai/sql-sessions/:sessionId', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const sessionId = Number(req.params.sessionId);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        return res.status(400).json({ error: 'Invalid session ID.' });
+      }
+      if (!isSqlConfigured() || !req.user) {
+        return res.status(404).json({ error: 'Session not found.' });
+      }
+      const sqlUser = await getOrCreateSqlUser({
+        uid: req.user.uid,
+        email: req.user.email,
+        displayName: req.user.name,
+      });
+      const data = await getChatSessionWithMessages(sqlUser.id, sessionId);
+      if (!data) {
+        return res.status(404).json({ error: 'Chat session not found.' });
+      }
+      const formattedMessages = data.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        model: m.model,
+        sources: m.sourcesJson ? safeParseJson(m.sourcesJson, undefined) : undefined,
+        createdAt: m.createdAt,
+      }));
+      return res.json({ session: data.session, messages: formattedMessages });
+    } catch (err) {
+      console.error('Error fetching SQL chat session:', err);
+      return res.status(500).json({ error: 'Unable to load chat session.' });
+    }
+  });
+
+  app.delete('/api/ai/sql-sessions/:sessionId', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const sessionId = Number(req.params.sessionId);
+      if (!Number.isInteger(sessionId) || sessionId <= 0) {
+        return res.status(400).json({ error: 'Invalid session ID.' });
+      }
+      if (!isSqlConfigured() || !req.user) {
+        return res.json({ deleted: true });
+      }
+      const sqlUser = await getOrCreateSqlUser({
+        uid: req.user.uid,
+        email: req.user.email,
+        displayName: req.user.name,
+      });
+      const deleted = await deleteChatSession(sqlUser.id, sessionId);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Chat session not found.' });
+      }
+      return res.json({ deleted: true });
+    } catch (err) {
+      console.error('Error deleting SQL chat session:', err);
+      return res.status(500).json({ error: 'Unable to delete chat session.' });
+    }
+  });
+
+  app.post('/api/ai/chatbot', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const {
+        sessionId,
+        workspaceId,
+        message,
+        model,
+        systemRole,
+        systemInstruction,
+        groundingMode,
+        userLatLng,
+        history,
+      } = req.body ?? {};
+
+      if (typeof message !== 'string' || !message.trim() || message.length > 8000) {
+        return res.status(400).json({ error: 'Message must be a non-empty string under 8,000 characters.' });
+      }
+      if (typeof workspaceId !== 'string' || !SAFE_ID_RE.test(workspaceId)) {
+        return res.status(400).json({ error: 'Valid workspaceId is required.' });
+      }
+
+      const mode: 'none' | 'search' | 'maps' =
+        groundingMode === 'search' || groundingMode === 'maps' ? groundingMode : 'none';
+      const requestedModel =
+        typeof model === 'string' && ALLOWED_CHATBOT_MODELS.has(model) ? model : 'gemini-4-hydrogen';
+      // Grounding modes default to gemini-4-hydrogen for reliable tool support and free-tier compatibility
+      const effectiveModel = mode === 'maps' || mode === 'search' ? 'gemini-4-hydrogen' : requestedModel;
+
+      const safeRole = typeof systemRole === 'string' && systemRole.trim() ? systemRole.trim().slice(0, 80) : 'General Assistant';
+      const safeSystemInstruction =
+        typeof systemInstruction === 'string' && systemInstruction.trim()
+          ? systemInstruction.trim().slice(0, 2000)
+          : 'You are a helpful, accurate AI assistant inside NEXORA Team Operating System. Format responses clearly with concise structure.';
+
+      // Resolve Cloud SQL user & prior conversation history if persisted
+      let sqlUserId: number | null = null;
+      let activeSessionId: number | null = null;
+      let priorTurns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+      if (isSqlConfigured() && req.user) {
+        const sqlUser = await getOrCreateSqlUser({
+          uid: req.user.uid,
+          email: req.user.email,
+          displayName: req.user.name,
+        });
+        sqlUserId = sqlUser.id;
+
+        if (typeof sessionId === 'number' && Number.isInteger(sessionId) && sessionId > 0) {
+          const existing = await getChatSessionWithMessages(sqlUser.id, sessionId);
+          if (existing) {
+            activeSessionId = existing.session.id;
+            priorTurns = existing.messages.slice(-20).map((m) => ({
+              role: m.role === 'user' ? 'user' : 'model',
+              parts: [{ text: m.content.slice(0, 4000) }],
+            }));
+          }
+        }
+      }
+
+      if (priorTurns.length === 0 && Array.isArray(history)) {
+        priorTurns = history
+          .slice(-16)
+          .filter((h: any) => h && typeof h.content === 'string' && (h.role === 'user' || h.role === 'assistant' || h.role === 'model'))
+          .map((h: any) => ({
+            role: h.role === 'user' ? ('user' as const) : ('model' as const),
+            parts: [{ text: h.content.slice(0, 4000) }],
+          }));
+      }
+
+      const ai = getGeminiClient();
+      const contents = [
+        ...priorTurns,
+        { role: 'user' as const, parts: [{ text: message.trim() }] },
+      ];
+
+      const config: Record<string, unknown> = {
+        systemInstruction: safeSystemInstruction,
+      };
+
+      if (mode === 'search') {
+        config.tools = [{ googleSearch: {} }];
+      } else if (mode === 'maps') {
+        // Strictly never combine googleMaps with googleSearch or responseMimeType/responseSchema
+        config.tools = [{ googleMaps: {} }];
+        const lat = Number(userLatLng?.latitude);
+        const lng = Number(userLatLng?.longitude);
+        if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+          config.toolConfig = {
+            retrievalConfig: {
+              latLng: { latitude: lat, longitude: lng },
+            },
+          };
+        }
+      }
+
+      const response = await ai.models.generateContent({
+        model: effectiveModel,
+        contents,
+        config,
+      });
+
+      const replyText = response.text?.trim() || 'No response generated.';
+      const sources = extractGroundingSources(response);
+      const hasSources = sources.web.length > 0 || sources.maps.length > 0;
+      const sourcesJson = hasSources ? JSON.stringify(sources) : null;
+
+      let persistedSession: any = null;
+      if (sqlUserId !== null) {
+        if (!activeSessionId) {
+          persistedSession = await createChatSession({
+            userId: sqlUserId,
+            workspaceId,
+            title: message.trim().slice(0, 100),
+            model: effectiveModel,
+            systemRole: safeRole,
+            systemInstruction: safeSystemInstruction,
+            groundingMode: mode,
+          });
+          activeSessionId = persistedSession.id;
+        } else {
+          await updateChatSessionMeta(sqlUserId, activeSessionId, {
+            model: effectiveModel,
+            systemRole: safeRole,
+            systemInstruction: safeSystemInstruction,
+            groundingMode: mode,
+          });
+        }
+
+        if (activeSessionId !== null) {
+          await appendChatMessages(activeSessionId, [
+            { role: 'user', content: message.trim(), model: effectiveModel },
+            { role: 'assistant', content: replyText, model: effectiveModel, sourcesJson },
+          ]);
+        }
+      }
+
+      return res.json({
+        sessionId: activeSessionId,
+        session: persistedSession,
+        reply: replyText,
+        model: effectiveModel,
+        groundingMode: mode,
+        sources: hasSources ? sources : undefined,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  // ==================== ANALYZE DOCS & FILES (PDF, DOCX, XLSX, PPTX) ====================
+
+  app.get('/api/ai/doc-analyses', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+      if (!SAFE_ID_RE.test(workspaceId)) {
+        return res.status(400).json({ error: 'Valid workspaceId is required.' });
+      }
+      if (!isSqlConfigured() || !req.user) {
+        return res.json({ analyses: [] });
+      }
+      const sqlUser = await getOrCreateSqlUser({
+        uid: req.user.uid,
+        email: req.user.email,
+        displayName: req.user.name,
+      });
+      const rows = await listDocumentAnalyses(sqlUser.id, workspaceId);
+      const analyses = rows.map((r) => ({
+        id: r.id,
+        fileName: r.fileName,
+        mimeType: r.mimeType,
+        fileSize: r.fileSize,
+        mode: r.mode,
+        prompt: r.prompt,
+        reply: r.reply,
+        structuredData: r.structuredJson ? safeParseJson(r.structuredJson, null) : null,
+        createdAt: r.createdAt,
+      }));
+      return res.json({ analyses });
+    } catch (err) {
+      console.error('Error listing document analyses:', err);
+      return res.status(500).json({ error: 'Unable to load saved document analyses.' });
+    }
+  });
+
+  app.delete('/api/ai/doc-analyses/:id', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid analysis ID.' });
+      }
+      if (!isSqlConfigured() || !req.user) {
+        return res.json({ deleted: true });
+      }
+      const sqlUser = await getOrCreateSqlUser({
+        uid: req.user.uid,
+        email: req.user.email,
+        displayName: req.user.name,
+      });
+      const deleted = await deleteDocumentAnalysis(sqlUser.id, id);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Document analysis not found.' });
+      }
+      return res.json({ deleted: true });
+    } catch (err) {
+      console.error('Error deleting document analysis:', err);
+      return res.status(500).json({ error: 'Unable to delete document analysis.' });
+    }
+  });
+
+  app.post('/api/ai/analyze-doc', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { workspaceId, fileName, mimeType, dataBase64, mode, prompt, followUpHistory } = req.body ?? {};
+      if (typeof workspaceId !== 'string' || !SAFE_ID_RE.test(workspaceId)) {
+        return res.status(400).json({ error: 'Valid workspaceId is required.' });
+      }
+      if (typeof fileName !== 'string' || !fileName.trim()) {
+        return res.status(400).json({ error: 'File name is required.' });
+      }
+      if (typeof mimeType !== 'string' || !ALLOWED_DOC_MIMES.has(mimeType)) {
+        return res.status(400).json({
+          error: 'Unsupported document type. Upload a .pdf, .docx, .xlsx, .pptx, .csv, or .txt file.',
+        });
+      }
+      if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
+        return res.status(400).json({ error: 'Encoded document payload is required.' });
+      }
+      const cleanedBase64 = dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const approxBytes = Math.floor((cleanedBase64.length * 3) / 4);
+      const maxDocBytes = 15 * 1024 * 1024;
+      if (approxBytes <= 0 || approxBytes > maxDocBytes) {
+        return res.status(413).json({ error: 'Document exceeds the 15 MB analysis limit.' });
+      }
+
+      const analysisMode: 'summary' | 'extract' | 'qa' =
+        mode === 'extract' || mode === 'qa' ? mode : 'summary';
+      const userQuestion =
+        typeof prompt === 'string' && prompt.trim()
+          ? prompt.trim().slice(0, 2000)
+          : analysisMode === 'extract'
+            ? 'Extract structured key points, entities, metrics, dates, and action items from this document.'
+            : 'Provide a clear executive summary, key takeaways, and notable figures from this document.';
+
+      const ai = getGeminiClient();
+
+      let replyText = '';
+      let structuredData: Record<string, unknown> | null = null;
+
+      if (analysisMode === 'extract') {
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: cleanedBase64 } },
+                { text: `${userQuestion}\nRely strictly on facts present in the attached document.` },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction:
+              'You are a precision document analyst. Extract verifiable structured information from uploaded PDF, Word, Excel, and PowerPoint files without inventing facts.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                documentType: { type: Type.STRING },
+                summary: { type: Type.STRING },
+                keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                entities: { type: Type.ARRAY, items: { type: Type.STRING } },
+                metrics: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      label: { type: Type.STRING },
+                      value: { type: Type.STRING },
+                    },
+                  },
+                },
+                actionItems: { type: Type.ARRAY, items: { type: Type.STRING } },
+                importantDates: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+            },
+          },
+        });
+        structuredData = safeParseJson<Record<string, unknown> | null>(response.text, null);
+        replyText =
+          typeof structuredData?.summary === 'string' && structuredData.summary.trim()
+            ? structuredData.summary
+            : 'Structured data extracted from document.';
+      } else {
+        const priorContext = Array.isArray(followUpHistory)
+          ? followUpHistory
+              .slice(-8)
+              .filter((m: any) => m && typeof m.content === 'string')
+              .map((m: any) => `${m.role === 'user' ? 'User' : 'Analyst'}: ${m.content.slice(0, 1500)}`)
+              .join('\n')
+          : '';
+        const textPrompt = priorContext
+          ? `Prior Q&A on this document:\n${priorContext}\n\nNew question:\n${userQuestion}`
+          : userQuestion;
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: cleanedBase64 } },
+                { text: textPrompt },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction:
+              'You are a thorough document analyst. Answer strictly grounded in the uploaded file. Cite section headings, slide numbers, or sheet names when visible, and clearly state if a detail is not in the document.',
+          },
+        });
+        replyText = response.text?.trim() || 'No analysis generated.';
+      }
+
+      let savedId: number | null = null;
+      if (isSqlConfigured() && req.user) {
+        const sqlUser = await getOrCreateSqlUser({
+          uid: req.user.uid,
+          email: req.user.email,
+          displayName: req.user.name,
+        });
+        const saved = await createDocumentAnalysis({
+          userId: sqlUser.id,
+          workspaceId,
+          fileName: fileName.trim(),
+          mimeType,
+          fileSize: approxBytes,
+          mode: analysisMode,
+          prompt: userQuestion,
+          reply: replyText,
+          structuredJson: structuredData ? JSON.stringify(structuredData) : null,
+        });
+        savedId = saved.id;
+      }
+
+      return res.json({
+        id: savedId,
+        fileName: fileName.trim(),
+        mimeType,
+        fileSize: approxBytes,
+        mode: analysisMode,
+        reply: replyText,
+        structuredData,
+        model: 'gemini-4-hydrogen',
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  // ==================== AUTONOMOUS DEEP RESEARCH (INTERACTIONS API + CLOUD SQL) ====================
+
+  app.get('/api/ai/deep-research', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+      if (!SAFE_ID_RE.test(workspaceId)) {
+        return res.status(400).json({ error: 'Valid workspaceId is required.' });
+      }
+      if (!isSqlConfigured() || !req.user) {
+        return res.json({ jobs: [] });
+      }
+      const sqlUser = await getOrCreateSqlUser({
+        uid: req.user.uid,
+        email: req.user.email,
+        displayName: req.user.name,
+      });
+      const rows = await listDeepResearchJobs(sqlUser.id, workspaceId);
+      const jobs = rows.map((r) => ({
+        id: r.id,
+        interactionId: r.interactionId,
+        prompt: r.prompt,
+        status: r.status,
+        steps: safeParseJson(r.stepsJson, []),
+        reportMarkdown: r.reportMarkdown || '',
+        citations: safeParseJson(r.citationsJson, []),
+        errorMessage: r.errorMessage || null,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      }));
+      return res.json({ jobs });
+    } catch (err) {
+      console.error('Error listing deep research jobs:', err);
+      return res.status(500).json({ error: 'Unable to load saved research jobs.' });
+    }
+  });
+
+  app.post('/api/ai/deep-research', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { workspaceId, prompt } = req.body ?? {};
+      if (typeof workspaceId !== 'string' || !SAFE_ID_RE.test(workspaceId)) {
+        return res.status(400).json({ error: 'Valid workspaceId is required.' });
+      }
+      if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) {
+        return res.status(400).json({ error: 'Research prompt must be non-empty and under 4,000 characters.' });
+      }
+
+      const ai = getGeminiClient();
+      const interaction = await (ai as any).interactions.create({
+        input: prompt.trim(),
+        agent: 'deep-research-preview-04-2026',
+        background: true,
+        agent_config: {
+          type: 'deep-research',
+          thinking_summaries: 'auto',
+        },
+      });
+
+      const interactionId = typeof interaction?.id === 'string' ? interaction.id : '';
+      if (!interactionId) {
+        return res.status(502).json({ error: 'Deep Research agent did not return an interaction ID.' });
+      }
+      const status = typeof interaction?.status === 'string' ? interaction.status : 'in_progress';
+
+      let jobId: number | null = null;
+      if (isSqlConfigured() && req.user) {
+        const sqlUser = await getOrCreateSqlUser({
+          uid: req.user.uid,
+          email: req.user.email,
+          displayName: req.user.name,
+        });
+        const saved = await createDeepResearchJob({
+          userId: sqlUser.id,
+          workspaceId,
+          prompt: prompt.trim(),
+          interactionId,
+          status,
+        });
+        jobId = saved.id;
+      }
+
+      return res.json({
+        jobId,
+        interactionId,
+        status,
+        prompt: prompt.trim(),
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/ai/deep-research/:interactionId', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const interactionId = String(req.params.interactionId || '').trim();
+      if (!interactionId || interactionId.length > 200 || !/^[a-zA-Z0-9._:-]+$/.test(interactionId)) {
+        return res.status(400).json({ error: 'Invalid research interaction ID.' });
+      }
+
+      let sqlUserId: number | null = null;
+      if (isSqlConfigured() && req.user) {
+        const sqlUser = await getOrCreateSqlUser({
+          uid: req.user.uid,
+          email: req.user.email,
+          displayName: req.user.name,
+        });
+        sqlUserId = sqlUser.id;
+        const owned = await getDeepResearchJobByInteractionId(sqlUser.id, interactionId);
+        if (!owned) {
+          return res.status(404).json({ error: 'Research job not found.' });
+        }
+      }
+
+      const ai = getGeminiClient();
+      const interaction = await (ai as any).interactions.get(interactionId);
+      const parsed = parseDeepResearchInteraction(interaction);
+
+      if (sqlUserId !== null) {
+        await updateDeepResearchJob(sqlUserId, interactionId, {
+          status: parsed.status,
+          stepsJson: JSON.stringify(parsed.steps),
+          reportMarkdown: parsed.reportMarkdown || null,
+          citationsJson: JSON.stringify(parsed.citations),
+          errorMessage: parsed.errorMessage,
+        });
+      }
+
+      return res.json({
+        interactionId,
+        ...parsed,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      return res.status(status).json({ error: message });
     }
   });
 
@@ -1198,64 +1985,466 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // ==================== VERIFIED OPPORTUNITY DISCOVERY ====================
+  // ==================== VERIFIED WORLDWIDE HACKATHON DISCOVERY ====================
 
-  app.get('/api/opportunities/discover', async (_req: Request, res: Response) => {
-    const liveItems: Array<Record<string, unknown>> = [];
-    let liveSourceStatus = 'connected';
+  interface LiveDiscoveryItem {
+    externalId: string;
+    name: string;
+    category: string;
+    organizer: string;
+    description: string;
+    website: string;
+    registrationUrl: string;
+    deadline: string;
+    eventDates: string;
+    location: string;
+    country: string;
+    state: string;
+    city: string;
+    latitude: number | null;
+    longitude: number | null;
+    mode: 'Online' | 'Offline' | 'Hybrid';
+    eligibility: string;
+    teamSize: string;
+    prizeDetails: string;
+    skills: string[];
+    source: string;
+    region?: string;
+  }
+
+  let discoveryCache: {
+    expiresAt: number;
+    payload: {
+      liveSourceStatus: string;
+      sources: Array<{ name: string; count: number; status: 'ok' | 'unavailable' }>;
+      liveItems: LiveDiscoveryItem[];
+      verifiedPortals: Array<{ name: string; category: string; url: string; description: string }>;
+      fetchedAt: string;
+    };
+  } | null = null;
+
+  const safeHttpUrl = (raw?: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
     try {
-      const cfResp = await fetch('https://codeforces.com/api/contest.list?gym=false', {
-        headers: { 'User-Agent': 'NEXORA-App' },
-      });
-      if (cfResp.ok) {
-        const cfJson = (await cfResp.json()) as { status?: string; result?: Array<Record<string, any>> };
-        if (cfJson.status === 'OK' && Array.isArray(cfJson.result)) {
-          const upcoming = cfJson.result
-            .filter((c) => c.phase === 'BEFORE' && typeof c.startTimeSeconds === 'number')
-            .sort((a, b) => a.startTimeSeconds - b.startTimeSeconds)
-            .slice(0, 8);
-          for (const c of upcoming) {
-            const startDate = new Date(c.startTimeSeconds * 1000).toISOString().split('T')[0];
-            liveItems.push({
-              externalId: `cf-${c.id}`,
-              name: String(c.name),
-              category: 'Coding Competition',
-              organizer: 'Codeforces',
-              description: `Verified upcoming competitive programming round (${Math.round((c.durationSeconds || 7200) / 60)} min duration).`,
-              website: `https://codeforces.com/contests/${c.id}`,
-              registrationUrl: `https://codeforces.com/contestRegistration/${c.id}`,
-              deadline: startDate,
-              eventDates: startDate,
-              location: 'Online',
-              mode: 'Online',
-              eligibility: 'Open to registered Codeforces participants',
-              teamSize: 'Individual',
-              source: 'Codeforces Official API',
-            });
-          }
-        }
-      } else {
-        liveSourceStatus = 'unavailable';
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
       }
+      return '';
     } catch {
-      liveSourceStatus = 'unavailable';
+      return '';
+    }
+  };
+
+  const stripHtmlText = (raw?: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+  };
+
+  const formatIsoDateRange = (startsAt?: unknown, endsAt?: unknown): string => {
+    const startStr = typeof startsAt === 'string' && startsAt ? startsAt.slice(0, 10) : '';
+    const endStr = typeof endsAt === 'string' && endsAt ? endsAt.slice(0, 10) : '';
+    if (startStr && endStr && startStr !== endStr) return `${startStr} to ${endStr}`;
+    return startStr || endStr || '';
+  };
+
+  app.get('/api/opportunities/discover', async (req: Request, res: Response) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    if (!forceRefresh && discoveryCache && Date.now() < discoveryCache.expiresAt) {
+      res.json(discoveryCache.payload);
+      return;
     }
 
-    const verifiedPortals = [
-      { name: 'Devpost Hackathons', category: 'Hackathons', url: 'https://devpost.com/hackathons', description: 'Global online & in-person hackathons directory.' },
-      { name: 'Major League Hacking (MLH)', category: 'Student Hackathons', url: 'https://mlh.io/seasons', description: 'Official student hackathon league schedule.' },
-      { name: 'Kaggle Competitions', category: 'AI & Data Science', url: 'https://www.kaggle.com/competitions', description: 'Verified machine learning & data science challenges.' },
-      { name: 'Devfolio', category: 'Builder Hackathons', url: 'https://devfolio.co/hackathons', description: 'University and developer builder hackathons.' },
-      { name: 'Google Summer of Code', category: 'Developer Programs', url: 'https://summerofcode.withgoogle.com/', description: 'Global open-source mentorship program.' },
-      { name: 'Y Combinator Startup School', category: 'Startup Programs', url: 'https://www.startupschool.org/', description: 'Free startup founder curriculum and community.' },
+    const fetchMlh = async (): Promise<LiveDiscoveryItem[]> => {
+      const seasonYear = new Date().getUTCFullYear() + (new Date().getUTCMonth() >= 6 ? 1 : 0);
+      const mlhUrl = `https://mlh.io/seasons/${seasonYear}/events`;
+      const resp = await fetch(mlhUrl, {
+        headers: { 'User-Agent': 'NEXORA-App/1.0', Accept: 'text/html' },
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!resp.ok) throw new Error(`MLH HTTP ${resp.status}`);
+      const html = await resp.text();
+      const match = html.match(/<script[^>]*data-page="app"[^>]*>([\s\S]*?)<\/script>/);
+      if (!match) return [];
+      const parsed = JSON.parse(match[1]) as {
+        props?: { upcomingEvents?: Array<Record<string, any>> };
+      };
+      const upcoming = Array.isArray(parsed?.props?.upcomingEvents) ? parsed.props.upcomingEvents : [];
+      const out: LiveDiscoveryItem[] = [];
+      for (const ev of upcoming.slice(0, 40)) {
+        const venue = (ev.venueAddress || {}) as { city?: string; state?: string; country?: string };
+        const rawFormat = String(ev.formatType || ev.formatLabel || '').toLowerCase();
+        const mode: 'Online' | 'Offline' | 'Hybrid' = rawFormat.includes('hybrid')
+          ? 'Hybrid'
+          : rawFormat.includes('digital') || rawFormat.includes('online') || rawFormat.includes('virtual')
+            ? 'Online'
+            : 'Offline';
+
+        const geo = extractLocationParts({
+          city: venue.city,
+          state: venue.state,
+          country: venue.country,
+          location: typeof ev.location === 'string' ? ev.location : '',
+        });
+        const coords =
+          mode === 'Online' && !geo.city && !geo.country
+            ? null
+            : resolveCoords({
+                city: geo.city,
+                state: geo.state,
+                country: geo.country,
+                location: typeof ev.location === 'string' ? ev.location : '',
+              });
+
+        const website =
+          safeHttpUrl(ev.websiteUrl) ||
+          (typeof ev.url === 'string' && ev.url.startsWith('/') ? `https://mlh.io${ev.url}` : 'https://mlh.io/seasons');
+        const focusTags = Array.isArray(ev.customFields?.hackathon_focus)
+          ? ev.customFields.hackathon_focus.map((x: unknown) => stripHtmlText(x)).filter(Boolean).slice(0, 5)
+          : [];
+        const startDate = typeof ev.startsAt === 'string' ? ev.startsAt.slice(0, 10) : '';
+        const dateLabel = stripHtmlText(ev.dateRange) || formatIsoDateRange(ev.startsAt, ev.endsAt);
+
+        out.push({
+          externalId: `mlh-${String(ev.id || ev.slug || ev.name)}`,
+          name: stripHtmlText(ev.name).slice(0, 160),
+          category: 'Hackathon',
+          organizer: stripHtmlText(ev.organizationName) || 'Major League Hacking (MLH)',
+          description: `${ev.formatLabel ? `${stripHtmlText(ev.formatLabel)} ` : ''}MLH Official Season Hackathon${
+            ev.region ? ` (${stripHtmlText(ev.region)} Region)` : ''
+          }.`,
+          website,
+          registrationUrl: website,
+          deadline: startDate,
+          eventDates: dateLabel,
+          location:
+            mode === 'Online' && !geo.city
+              ? 'Online (Global)'
+              : composeLocationDisplay(geo.city, geo.state, geo.country, stripHtmlText(ev.location)),
+          country: geo.country,
+          state: geo.state,
+          city: geo.city,
+          latitude: coords ? coords.lat : null,
+          longitude: coords ? coords.lng : null,
+          mode,
+          eligibility:
+            Array.isArray(ev.customFields?.underserved_types) && ev.customFields.underserved_types.length > 0
+              ? ev.customFields.underserved_types.map((x: unknown) => stripHtmlText(x)).join(', ')
+              : 'Open to students & eligible builders',
+          teamSize: '1-4 builders',
+          prizeDetails: 'Official MLH Season Prizes & Tracks',
+          skills: focusTags.length > 0 ? focusTags : ['Hackathon', 'Software'],
+          source: 'MLH Official',
+          region: stripHtmlText(ev.region) || undefined,
+        });
+      }
+      return out;
+    };
+
+    const fetchDevfolio = async (): Promise<LiveDiscoveryItem[]> => {
+      const queryTypes = ['application_open', 'upcoming'] as const;
+      const responses = await Promise.allSettled(
+        queryTypes.map(async (qType) => {
+          const resp = await fetch('https://api.devfolio.co/api/search/hackathons', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'NEXORA-App/1.0' },
+            body: JSON.stringify({ type: qType, from: 0, size: 25 }),
+            signal: AbortSignal.timeout(6500),
+          });
+          if (!resp.ok) throw new Error(`Devfolio HTTP ${resp.status}`);
+          return (await resp.json()) as { hits?: { hits?: Array<{ _source?: Record<string, any> }> } };
+        })
+      );
+
+      const seenUuid = new Set<string>();
+      const out: LiveDiscoveryItem[] = [];
+
+      for (const settled of responses) {
+        if (settled.status !== 'fulfilled') continue;
+        const hits = Array.isArray(settled.value?.hits?.hits) ? settled.value.hits.hits : [];
+        for (const hit of hits) {
+          const s = hit?._source;
+          if (!s || !s.name || s.private === true) continue;
+          const uid = String(s.uuid || s.slug || s.name);
+          if (seenUuid.has(uid)) continue;
+          seenUuid.add(uid);
+
+          const isOnline = Boolean(s.is_online);
+          const geo = extractLocationParts({
+            city: s.city,
+            state: s.state,
+            country: s.country,
+            location: s.location,
+          });
+          const mode: 'Online' | 'Offline' | 'Hybrid' = isOnline
+            ? geo.city || geo.country
+              ? 'Hybrid'
+              : 'Online'
+            : 'Offline';
+          const coords =
+            mode === 'Online' && !geo.city && !geo.country
+              ? null
+              : resolveCoords({
+                  city: geo.city,
+                  state: geo.state,
+                  country: geo.country,
+                  location: s.location,
+                });
+
+          const slug = typeof s.slug === 'string' && /^[a-zA-Z0-9_-]+$/.test(s.slug) ? s.slug : '';
+          const website = slug ? `https://${slug}.devfolio.co/` : 'https://devfolio.co/hackathons';
+          const firstPrize =
+            Array.isArray(s.prizes) && s.prizes.length > 0 && s.prizes[0]?.name
+              ? stripHtmlText(s.prizes[0].name).slice(0, 120)
+              : '';
+          const themes = Array.isArray(s.themes)
+            ? s.themes
+                .map((t: any) => stripHtmlText(typeof t === 'string' ? t : t?.name))
+                .filter(Boolean)
+                .slice(0, 6)
+            : [];
+          const teamSizeStr =
+            typeof s.team_min === 'number' && typeof s.team_size === 'number'
+              ? `${s.team_min}-${s.team_size} builders`
+              : typeof s.team_size === 'number'
+                ? `Up to ${s.team_size} builders`
+                : '1-4 builders';
+
+          const displayPlace =
+            mode === 'Online' && !geo.city && !geo.country
+              ? 'Online (Global)'
+              : composeLocationDisplay(geo.city, geo.state, geo.country, stripHtmlText(s.location));
+
+          out.push({
+            externalId: `devfolio-${uid}`,
+            name: stripHtmlText(s.name).slice(0, 160),
+            category: 'Hackathon',
+            organizer: stripHtmlText(s.hosted_by) || 'Devfolio Community',
+            description: stripHtmlText(s.tagline || s.desc || 'Verified live builder hackathon on Devfolio.').slice(0, 400),
+            website,
+            registrationUrl: website,
+            deadline: typeof s.starts_at === 'string' ? s.starts_at.slice(0, 10) : '',
+            eventDates: formatIsoDateRange(s.starts_at, s.ends_at),
+            location: displayPlace.slice(0, 160),
+            country: geo.country,
+            state: geo.state,
+            city: geo.city,
+            latitude: coords ? coords.lat : null,
+            longitude: coords ? coords.lng : null,
+            mode,
+            eligibility: 'Open to builders & students via Devfolio',
+            teamSize: teamSizeStr,
+            prizeDetails: firstPrize,
+            skills: themes.length > 0 ? themes : ['Web3', 'AI', 'Full-Stack'],
+            source: 'Devfolio Official',
+          });
+        }
+      }
+      return out;
+    };
+
+    const fetchDevpost = async (): Promise<LiveDiscoveryItem[]> => {
+      const endpoints = [
+        'https://devpost.com/api/hackathons?status[]=upcoming&status[]=open&challenge_type[]=in-person&page=1',
+        'https://devpost.com/api/hackathons?status[]=upcoming&status[]=open&challenge_type[]=in-person&page=2',
+        'https://devpost.com/api/hackathons?status[]=upcoming&status[]=open&page=1',
+      ];
+      const settledList = await Promise.allSettled(
+        endpoints.map(async (url) => {
+          const resp = await fetch(url, {
+            headers: { 'User-Agent': 'NEXORA-App/1.0', Accept: 'application/json' },
+            signal: AbortSignal.timeout(6500),
+          });
+          if (!resp.ok) throw new Error(`Devpost HTTP ${resp.status}`);
+          return (await resp.json()) as { hackathons?: Array<Record<string, any>> };
+        })
+      );
+
+      const seenId = new Set<string>();
+      const out: LiveDiscoveryItem[] = [];
+      for (const settled of settledList) {
+        if (settled.status !== 'fulfilled') continue;
+        const rows = Array.isArray(settled.value?.hackathons) ? settled.value.hackathons : [];
+        for (const h of rows) {
+          const idKey = String(h.id || h.title || '');
+          if (!idKey || seenId.has(idKey)) continue;
+          seenId.add(idKey);
+
+          const rawLoc = stripHtmlText(h.displayed_location?.location || 'Online');
+          const lowerLoc = rawLoc.toLowerCase();
+          const isOnlineOnly = lowerLoc === 'online' || lowerLoc === 'virtual' || !rawLoc;
+          const isHybrid = !isOnlineOnly && (lowerLoc.includes('+ online') || lowerLoc.includes('hybrid'));
+          const mode: 'Online' | 'Offline' | 'Hybrid' = isOnlineOnly ? 'Online' : isHybrid ? 'Hybrid' : 'Offline';
+
+          const geo = isOnlineOnly ? { country: '', state: '', city: '' } : extractLocationParts({ location: rawLoc });
+          const coords = isOnlineOnly
+            ? null
+            : resolveCoords({
+                city: geo.city,
+                state: geo.state,
+                country: geo.country,
+                location: rawLoc,
+              });
+
+          const prizeClean = stripHtmlText(h.prize_amount);
+          const prizeDisplay = prizeClean && prizeClean !== '$0' ? `${prizeClean} in prizes` : '';
+          const themes = Array.isArray(h.themes)
+            ? h.themes.map((t: any) => stripHtmlText(t?.name)).filter(Boolean).slice(0, 6)
+            : [];
+          const website = safeHttpUrl(h.url) || 'https://devpost.com/hackathons';
+
+          out.push({
+            externalId: `devpost-${idKey}`,
+            name: stripHtmlText(h.title).slice(0, 160),
+            category: 'Hackathon',
+            organizer: stripHtmlText(h.organization_name) || 'Devpost Organizer',
+            description: `${stripHtmlText(h.time_left_to_submission) ? `${stripHtmlText(h.time_left_to_submission)} · ` : ''}${
+              typeof h.registrations_count === 'number' && h.registrations_count > 0
+                ? `${h.registrations_count.toLocaleString()} participants registered`
+                : 'Verified public hackathon on Devpost'
+            }.`,
+            website,
+            registrationUrl: website,
+            deadline: '',
+            eventDates: stripHtmlText(h.submission_period_dates),
+            location: isOnlineOnly
+              ? 'Online (Global)'
+              : composeLocationDisplay(geo.city, geo.state, geo.country, rawLoc).slice(0, 160),
+            country: geo.country,
+            state: geo.state,
+            city: geo.city,
+            latitude: coords ? coords.lat : null,
+            longitude: coords ? coords.lng : null,
+            mode,
+            eligibility: stripHtmlText(h.eligibility_requirement_invite_only_description) || 'Open to public participants',
+            teamSize: '1-4 builders',
+            prizeDetails: prizeDisplay,
+            skills: themes.length > 0 ? themes : ['Innovation', 'Software'],
+            source: 'Devpost Official',
+          });
+        }
+      }
+      return out;
+    };
+
+    const fetchCodeforces = async (): Promise<LiveDiscoveryItem[]> => {
+      const cfResp = await fetch('https://codeforces.com/api/contest.list?gym=false', {
+        headers: { 'User-Agent': 'NEXORA-App/1.0' },
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!cfResp.ok) throw new Error(`Codeforces HTTP ${cfResp.status}`);
+      const cfJson = (await cfResp.json()) as { status?: string; result?: Array<Record<string, any>> };
+      if (cfJson.status !== 'OK' || !Array.isArray(cfJson.result)) return [];
+      const upcoming = cfJson.result
+        .filter((c) => c.phase === 'BEFORE' && typeof c.startTimeSeconds === 'number')
+        .sort((a, b) => a.startTimeSeconds - b.startTimeSeconds)
+        .slice(0, 6);
+
+      return upcoming.map((c) => {
+        const startDate = new Date(c.startTimeSeconds * 1000).toISOString().split('T')[0];
+        return {
+          externalId: `cf-${c.id}`,
+          name: stripHtmlText(c.name).slice(0, 160),
+          category: 'Coding Competition',
+          organizer: 'Codeforces',
+          description: `Verified upcoming competitive programming round (${Math.round((c.durationSeconds || 7200) / 60)} min duration).`,
+          website: `https://codeforces.com/contests/${c.id}`,
+          registrationUrl: `https://codeforces.com/contestRegistration/${c.id}`,
+          deadline: startDate,
+          eventDates: startDate,
+          location: 'Online (Global)',
+          country: '',
+          state: '',
+          city: '',
+          latitude: null,
+          longitude: null,
+          mode: 'Online',
+          eligibility: 'Open to registered Codeforces participants',
+          teamSize: 'Individual',
+          prizeDetails: 'Rated Global Leaderboard',
+          skills: ['Algorithms', 'Data Structures', 'Competitive Programming'],
+          source: 'Codeforces Official',
+        };
+      });
+    };
+
+    const [mlhRes, devfolioRes, devpostRes, cfRes] = await Promise.allSettled([
+      fetchMlh(),
+      fetchDevfolio(),
+      fetchDevpost(),
+      fetchCodeforces(),
+    ]);
+
+    const sourceBuckets: Array<{ name: string; res: PromiseSettledResult<LiveDiscoveryItem[]> }> = [
+      { name: 'MLH Official', res: mlhRes },
+      { name: 'Devfolio Official', res: devfolioRes },
+      { name: 'Devpost Official', res: devpostRes },
+      { name: 'Codeforces Official', res: cfRes },
     ];
 
-    res.json({
+    const sources: Array<{ name: string; count: number; status: 'ok' | 'unavailable' }> = [];
+    const merged: LiveDiscoveryItem[] = [];
+    const seenNormalizedNames = new Map<string, number>();
+
+    for (const bucket of sourceBuckets) {
+      if (bucket.res.status === 'fulfilled') {
+        sources.push({ name: bucket.name, count: bucket.res.value.length, status: 'ok' });
+        for (const item of bucket.res.value) {
+          if (!item.name) continue;
+          const normKey = item.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+          const existingIdx = seenNormalizedNames.get(normKey);
+          if (existingIdx !== undefined) {
+            // Merge missing geo/prize data into existing record if newer item has richer location
+            const prev = merged[existingIdx];
+            if (!prev.city && item.city) prev.city = item.city;
+            if (!prev.state && item.state) prev.state = item.state;
+            if (!prev.country && item.country) prev.country = item.country;
+            if (prev.latitude === null && item.latitude !== null) {
+              prev.latitude = item.latitude;
+              prev.longitude = item.longitude;
+            }
+            if (!prev.prizeDetails && item.prizeDetails) prev.prizeDetails = item.prizeDetails;
+            continue;
+          }
+          seenNormalizedNames.set(normKey, merged.length);
+          merged.push(item);
+        }
+      } else {
+        sources.push({ name: bucket.name, count: 0, status: 'unavailable' });
+      }
+    }
+
+    const okSources = sources.filter((s) => s.status === 'ok').length;
+    const liveSourceStatus =
+      okSources === sources.length ? 'connected' : okSources > 0 ? 'partial' : 'unavailable';
+
+    const verifiedPortals = [
+      { name: 'Devpost Hackathons', category: 'Worldwide Hackathons', url: 'https://devpost.com/hackathons', description: 'Global online & in-person hackathons directory across 100+ countries.' },
+      { name: 'Major League Hacking (MLH)', category: 'Student Hackathons', url: 'https://mlh.io/seasons', description: 'Official student hackathon league across North America, Europe, and APAC.' },
+      { name: 'Devfolio', category: 'Builder Hackathons', url: 'https://devfolio.co/hackathons', description: 'Leading India & global university and developer builder hackathons.' },
+      { name: 'Unstop Hackathons', category: 'India & APAC Hackathons', url: 'https://unstop.com/hackathons', description: 'National and corporate innovation challenges, coding contests, and hackathons.' },
+      { name: 'Kaggle Competitions', category: 'AI & Data Science', url: 'https://www.kaggle.com/competitions', description: 'Verified machine learning & data science challenges worldwide.' },
+      { name: 'Google Summer of Code', category: 'Developer Programs', url: 'https://summerofcode.withgoogle.com/', description: 'Global open-source mentorship program.' },
+    ];
+
+    const payload = {
       liveSourceStatus,
-      liveItems,
+      sources,
+      liveItems: merged,
       verifiedPortals,
       fetchedAt: new Date().toISOString(),
-    });
+    };
+
+    if (merged.length > 0) {
+      discoveryCache = {
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        payload,
+      };
+    }
+
+    res.json(payload);
   });
 
   app.all('/api/*', (_req: Request, res: Response) => {

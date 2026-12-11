@@ -205,6 +205,11 @@ export interface Opportunity {
   deadline?: string;
   eventDates?: string;
   location?: string;
+  country?: string;
+  state?: string;
+  city?: string;
+  latitude?: number | null;
+  longitude?: number | null;
   mode: 'Online' | 'Offline' | 'Hybrid';
   eligibility?: string;
   teamSize?: string;

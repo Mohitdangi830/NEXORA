@@ -15,7 +15,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { db, connectGoogleWorkspace, handleFirestoreError, OperationType } from '../lib/firebase';
-import { clampStr, logActivity, makeId, sanitizeUrl, triggerWorkspaceAutomations } from '../lib/workspaceService';
+import { clampStr, logActivity, makeId, sanitizeUrl, toLocalDateIso, triggerWorkspaceAutomations } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 import { CommentsPanel } from '../components/CommentsPanel';
 import type { WorkspaceEvent } from '../types/nexora';
@@ -61,7 +61,7 @@ export const EventsCalendar: React.FC = () => {
   const [description, setDescription] = useState('');
   const [eventType, setEventType] = useState('Team Meeting');
   const [organizer, setOrganizer] = useState('');
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(() => toLocalDateIso());
   const [time, setTime] = useState('10:00');
   const [location, setLocation] = useState('');
   const [meetingUrl, setMeetingUrl] = useState('');
@@ -90,7 +90,7 @@ export const EventsCalendar: React.FC = () => {
     setDescription('');
     setEventType('Team Meeting');
     setOrganizer('');
-    setDate(presetDate || new Date().toISOString().slice(0, 10));
+    setDate(presetDate || toLocalDateIso());
     setTime('10:00');
     setLocation('');
     setMeetingUrl('');
@@ -246,13 +246,13 @@ export const EventsCalendar: React.FC = () => {
 
   const handleImportGoogleCalendar = async () => {
     if (!activeWorkspaceId || !user || !canEdit) return;
-    let token = googleAccessToken;
-    if (!token) {
-      const res = await connectGoogleWorkspace();
-      token = res.accessToken;
-    }
     setSyncing(true);
     try {
+      let token = googleAccessToken;
+      if (!token) {
+        const res = await connectGoogleWorkspace();
+        token = res.accessToken;
+      }
       const timeMin = new Date().toISOString();
       const resp = await fetch(
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(selectedCalId)}/events?timeMin=${encodeURIComponent(timeMin)}&singleEvents=true&orderBy=startTime&maxResults=20`,
@@ -396,13 +396,13 @@ export const EventsCalendar: React.FC = () => {
       const d = new Date(start);
       d.setDate(start.getDate() + i);
       return {
-        iso: d.toISOString().slice(0, 10),
+        iso: toLocalDateIso(d),
         label: d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }),
       };
     });
   }, [cursorDate]);
 
-  const activeDayIso = cursorDate.toISOString().slice(0, 10);
+  const activeDayIso = toLocalDateIso(cursorDate);
   const sortedEvents = useMemo(() => [...events].sort((a, b) => a.date.localeCompare(b.date)), [events]);
 
   return (
@@ -465,9 +465,12 @@ export const EventsCalendar: React.FC = () => {
           <button
             type="button"
             onClick={() => {
+              if (viewMode === 'month') {
+                setCursorDate(new Date(cursorDate.getFullYear(), cursorDate.getMonth() - 1, 1));
+                return;
+              }
               const next = new Date(cursorDate);
-              if (viewMode === 'month') next.setMonth(next.getMonth() - 1);
-              else if (viewMode === 'week') next.setDate(next.getDate() - 7);
+              if (viewMode === 'week') next.setDate(next.getDate() - 7);
               else next.setDate(next.getDate() - 1);
               setCursorDate(next);
             }}
@@ -480,9 +483,12 @@ export const EventsCalendar: React.FC = () => {
           <button
             type="button"
             onClick={() => {
+              if (viewMode === 'month') {
+                setCursorDate(new Date(cursorDate.getFullYear(), cursorDate.getMonth() + 1, 1));
+                return;
+              }
               const next = new Date(cursorDate);
-              if (viewMode === 'month') next.setMonth(next.getMonth() + 1);
-              else if (viewMode === 'week') next.setDate(next.getDate() + 7);
+              if (viewMode === 'week') next.setDate(next.getDate() + 7);
               else next.setDate(next.getDate() + 1);
               setCursorDate(next);
             }}
@@ -512,7 +518,7 @@ export const EventsCalendar: React.FC = () => {
           <div className="grid grid-cols-7 divide-x divide-y divide-neutral-200 dark:divide-[#1E222E]">
             {monthCells.map((cell, idx) => {
               const dayEvents = cell.dateStr ? events.filter((e) => e.date === cell.dateStr) : [];
-              const isToday = cell.dateStr === new Date().toISOString().slice(0, 10);
+              const isToday = cell.dateStr === toLocalDateIso();
               return (
                 <div
                   key={idx}
@@ -727,13 +733,13 @@ export const EventsCalendar: React.FC = () => {
                 </div>
               )}
               <div className="flex items-center gap-3">
-                {liveSelected.meetingUrl && (
-                  <a href={liveSelected.meetingUrl} target="_blank" rel="noreferrer" className="text-[var(--accent)] inline-flex items-center gap-1 hover:underline">
+                {sanitizeUrl(liveSelected.meetingUrl) && (
+                  <a href={sanitizeUrl(liveSelected.meetingUrl)} target="_blank" rel="noopener noreferrer" className="text-[var(--accent)] inline-flex items-center gap-1 hover:underline">
                     Meeting Link <ExternalLink className="w-3 h-3" />
                   </a>
                 )}
-                {liveSelected.registrationUrl && (
-                  <a href={liveSelected.registrationUrl} target="_blank" rel="noreferrer" className="text-[#22D3EE] inline-flex items-center gap-1 hover:underline">
+                {sanitizeUrl(liveSelected.registrationUrl) && (
+                  <a href={sanitizeUrl(liveSelected.registrationUrl)} target="_blank" rel="noopener noreferrer" className="text-[#22D3EE] inline-flex items-center gap-1 hover:underline">
                     Register <ExternalLink className="w-3 h-3" />
                   </a>
                 )}

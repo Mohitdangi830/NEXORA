@@ -3,7 +3,7 @@ import { AlertTriangle, X } from 'lucide-react';
 import { useNexora } from '../context/NexoraContext';
 
 export const ConfirmDialog: React.FC = () => {
-  const { confirmRequest, closeConfirm } = useNexora();
+  const { confirmRequest, closeConfirm, pushToast } = useNexora();
   const [busy, setBusy] = useState(false);
 
   if (!confirmRequest) return null;
@@ -13,6 +13,9 @@ export const ConfirmDialog: React.FC = () => {
     try {
       await confirmRequest.onConfirm();
       closeConfirm();
+    } catch (err) {
+      console.error('Confirmation action failed:', err);
+      pushToast('Action could not be completed. Please retry.', 'error');
     } finally {
       setBusy(false);
     }

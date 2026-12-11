@@ -121,8 +121,11 @@ export const AutomationCenter: React.FC = () => {
       await triggerWorkspaceAutomations(activeWorkspaceId, user, rule.trigger, {
         title: `Manual test · ${rule.name}`,
         relatedTab: 'automation',
+        onlyRuleId: rule.id,
       });
       pushToast(`Executed "${rule.name}" automation action.`, 'success');
+    } catch {
+      pushToast('Failed to run automation test.', 'error');
     } finally {
       setRunningRuleId(null);
     }

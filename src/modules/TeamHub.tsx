@@ -95,12 +95,16 @@ export const TeamHub: React.FC = () => {
 
   const handleSendInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeWorkspaceId || !workspace || !user || !canManage || !inviteEmail.trim()) return;
+    const email = inviteEmail.trim();
+    if (!activeWorkspaceId || !workspace || !user || !canManage || !email) return;
     setInviting(true);
     try {
-      await inviteMemberToWorkspace(activeWorkspaceId, workspace.name, user, inviteEmail.trim(), inviteRole);
+      await inviteMemberToWorkspace(activeWorkspaceId, workspace.name, user, email, inviteRole);
       setInviteEmail('');
-      pushToast(`Invitation created for ${inviteEmail.trim()}. They will see an Accept banner upon signing in.`, 'success');
+      pushToast(`Invitation created for ${email}. They will see an Accept banner upon signing in.`, 'success');
+    } catch (err) {
+      console.error('Invite error:', err);
+      pushToast('Failed to send invitation. Check the email and retry.', 'error');
     } finally {
       setInviting(false);
     }

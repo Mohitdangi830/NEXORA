@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { doc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import {
   ResponsiveContainer,
@@ -12,7 +12,7 @@ import {
 } from 'recharts';
 import { Award, Plus, ExternalLink, Trash2, BarChart3, CheckCircle2 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { clampStr, logActivity, makeId, sanitizeUrl } from '../lib/workspaceService';
+import { clampStr, logActivity, makeId, sanitizeUrl, toLocalDateIso } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 import type { AchievementItem } from '../types/nexora';
 
@@ -39,13 +39,19 @@ export const AnalyticsAchievements: React.FC = () => {
   const [showForm, setShowForm] = useState(false);
   const [title, setTitle] = useState('');
   const [issuer, setIssuer] = useState('');
-  const [dateEarned, setDateEarned] = useState(new Date().toISOString().slice(0, 10));
+  const [dateEarned, setDateEarned] = useState(() => toLocalDateIso());
   const [category, setCategory] = useState(ACHIEVEMENT_CATEGORIES[0]);
   const [recipientName, setRecipientName] = useState(user?.displayName || '');
   const [credentialUrl, setCredentialUrl] = useState('');
   const [projectId, setProjectId] = useState('');
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!recipientName && user?.displayName) {
+      setRecipientName(user.displayName);
+    }
+  }, [user?.displayName]);
 
   // Real metrics derived strictly from Firestore workspace collections
   const metrics = useMemo(() => {

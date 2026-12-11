@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { db, connectGoogleWorkspace, handleFirestoreError, OperationType } from '../lib/firebase';
 import { PROJECT_COVER_BETA } from '../lib/assets';
-import { clampStr, logActivity, makeId, sanitizeUrl } from '../lib/workspaceService';
+import { clampStr, logActivity, makeId, sanitizeUrl, toLocalDateIso, toLocalRemindAt } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 
 interface GitHubStatus {
@@ -58,9 +58,6 @@ interface ExtractedEmailData {
   summary?: string;
   suggestedFollowUp?: string;
 }
-
-const DEV_GH_CALLBACK = 'https://ais-dev-mjoj4tbhgubnsir72zvtmt-504306937176.asia-east1.run.app/api/github/callback';
-const SHARED_GH_CALLBACK = 'https://ais-pre-mjoj4tbhgubnsir72zvtmt-504306937176.asia-east1.run.app/api/github/callback';
 
 export const IntegrationsHub: React.FC = () => {
   const {
@@ -134,7 +131,11 @@ export const IntegrationsHub: React.FC = () => {
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const origin = event.origin || '';
-      const trusted = origin.endsWith('.run.app') || origin.startsWith('http://localhost');
+      const trusted =
+        origin === window.location.origin ||
+        origin.endsWith('.run.app') ||
+        origin.endsWith('.vercel.app') ||
+        origin.startsWith('http://localhost');
       if (!trusted) return;
       if (event.data?.type === 'NEXORA_GITHUB_AUTH_SUCCESS') {
         pushToast('GitHub connected successfully.', 'success');
@@ -153,7 +154,10 @@ export const IntegrationsHub: React.FC = () => {
         pushToast(data.error || 'GitHub OAuth is not configured yet.', 'error');
         return;
       }
-      window.open(data.url, 'nexora_gh_oauth', 'width=600,height=700');
+      const popup = window.open(data.url, 'nexora_gh_oauth', 'width=600,height=700');
+      if (!popup) {
+        pushToast('Popup blocked. Please allow popups for this site to connect GitHub.', 'error');
+      }
     } catch {
       pushToast('Could not initiate GitHub OAuth flow.', 'error');
     }
@@ -175,6 +179,8 @@ export const IntegrationsHub: React.FC = () => {
           setGhRepos([]);
           await fetchGitHubStatus();
           pushToast('GitHub disconnected.', 'info');
+        } else {
+          pushToast('Failed to disconnect GitHub.', 'error');
         }
       },
     });
@@ -195,7 +201,7 @@ export const IntegrationsHub: React.FC = () => {
         ownerId: user.uid,
         ownerName: clampStr(user.displayName || user.email?.split('@')[0] || 'Builder', 120),
         memberIds: [user.uid],
-        startDate: new Date().toISOString().slice(0, 10),
+        startDate: toLocalDateIso(),
         status: 'Development',
         priority: 'Medium',
         githubUrl: sanitizeUrl(repo.html_url),
@@ -350,7 +356,7 @@ export const IntegrationsHub: React.FC = () => {
         classification: data.classification || 'Event',
         title: data.title || msg.subject,
         organizer: data.organizer || msg.from,
-        date: data.date || new Date().toISOString().slice(0, 10),
+        date: data.date || toLocalDateIso(),
         deadline: data.deadline || '',
         registrationUrl: data.registrationUrl || '',
         summary: data.summary || msg.snippet,
@@ -374,7 +380,7 @@ export const IntegrationsHub: React.FC = () => {
           description: clampStr(reviewData.summary, 2000),
           eventType: reviewData.classification === 'Meeting' ? 'Meeting' : 'Event',
           organizer: clampStr(reviewData.organizer, 120),
-          date: clampStr(reviewData.date || new Date().toISOString().slice(0, 10), 40),
+          date: clampStr(reviewData.date || toLocalDateIso(), 40),
           registrationUrl: sanitizeUrl(reviewData.registrationUrl),
           lastRegistrationDate: clampStr(reviewData.deadline, 40),
           status: 'Scheduled',
@@ -405,7 +411,7 @@ export const IntegrationsHub: React.FC = () => {
         pushToast('Saved to Hackathon Radar.', 'success');
       } else {
         const id = makeId('rem');
-        const remindDate = `${reviewData.deadline || reviewData.date || new Date().toISOString().slice(0, 10)}T09:00`;
+        const remindDate = toLocalRemindAt(reviewData.deadline || reviewData.date);
         await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'reminders', id), {
           workspaceId: activeWorkspaceId,
           title: clampStr(reviewData.title, 180),
@@ -430,8 +436,14 @@ export const IntegrationsHub: React.FC = () => {
   };
 
   const copyText = (val: string) => {
-    navigator.clipboard?.writeText(val);
-    pushToast('Copied callback URL to clipboard.', 'info');
+    if (!navigator.clipboard) {
+      pushToast('Clipboard access is unavailable in this browser.', 'error');
+      return;
+    }
+    navigator.clipboard
+      .writeText(val)
+      .then(() => pushToast('Copied callback URL to clipboard.', 'info'))
+      .catch(() => pushToast('Could not copy to clipboard.', 'error'));
   };
 
   return (
@@ -759,26 +771,21 @@ export const IntegrationsHub: React.FC = () => {
               <code className="font-mono text-neutral-800 dark:text-neutral-200">GITHUB_CLIENT_SECRET</code> in Settings &gt; Secrets:
             </p>
             <div className="space-y-1.5 font-mono">
-              <div className="flex items-center justify-between gap-2 bg-white dark:bg-[#10131A] px-3 py-1.5 rounded border border-neutral-200 dark:border-white/10">
-                <span className="truncate text-neutral-700 dark:text-neutral-300">{DEV_GH_CALLBACK}</span>
-                <button
-                  type="button"
-                  onClick={() => copyText(DEV_GH_CALLBACK)}
-                  className="text-neutral-400 hover:text-neutral-900 dark:hover:text-white shrink-0 cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="flex items-center justify-between gap-2 bg-white dark:bg-[#10131A] px-3 py-1.5 rounded border border-neutral-200 dark:border-white/10">
-                <span className="truncate text-neutral-700 dark:text-neutral-300">{SHARED_GH_CALLBACK}</span>
-                <button
-                  type="button"
-                  onClick={() => copyText(SHARED_GH_CALLBACK)}
-                  className="text-neutral-400 hover:text-neutral-900 dark:hover:text-white shrink-0 cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              {(() => {
+                const activeCallbackUrl = ghStatus.callbackUrl || `${window.location.origin}/api/github/callback`;
+                return (
+                  <div className="flex items-center justify-between gap-2 bg-white dark:bg-[#10131A] px-3 py-1.5 rounded border border-neutral-200 dark:border-white/10">
+                    <span className="truncate text-neutral-700 dark:text-neutral-300">{activeCallbackUrl}</span>
+                    <button
+                      type="button"
+                      onClick={() => copyText(activeCallbackUrl)}
+                      className="text-neutral-400 hover:text-neutral-900 dark:hover:text-white shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -799,7 +806,7 @@ export const IntegrationsHub: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <FolderGit2 className="w-4 h-4 text-neutral-400 shrink-0" />
                       <a
-                        href={repo.html_url}
+                        href={sanitizeUrl(repo.html_url) || '#'}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="font-medium text-sm text-neutral-900 dark:text-white hover:underline truncate"
@@ -889,7 +896,7 @@ export const IntegrationsHub: React.FC = () => {
                   {manualRepoInfo.fullName}
                 </span>
                 <a
-                  href={manualRepoInfo.htmlUrl}
+                  href={sanitizeUrl(manualRepoInfo.htmlUrl) || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 hover:underline"

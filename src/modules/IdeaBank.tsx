@@ -14,7 +14,7 @@ import {
   Edit3,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { clampStr, convertIdeaToProject, logActivity, triggerWorkspaceAutomations } from '../lib/workspaceService';
+import { clampStr, convertIdeaToProject, logActivity, toLocalDateIso, triggerWorkspaceAutomations } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 import { CommentsPanel } from '../components/CommentsPanel';
 import type { Idea, IdeaStatus, PriorityLevel } from '../types/nexora';
@@ -66,7 +66,7 @@ export const IdeaBank: React.FC = () => {
   const [convertTarget, setConvertTarget] = useState<Idea | null>(null);
   const [convertDeadline, setConvertDeadline] = useState(() => {
     const d = new Date(Date.now() + 30 * 86400000);
-    return d.toISOString().slice(0, 10);
+    return toLocalDateIso(d);
   });
   const [converting, setConverting] = useState(false);
 
@@ -255,6 +255,9 @@ export const IdeaBank: React.FC = () => {
       pushToast('Idea converted into a full Project Workspace with milestones and tasks!', 'success');
       setSelectedProjectId(projectId);
       setActiveTab('projects');
+    } catch (err) {
+      console.error('Idea conversion failed:', err);
+      pushToast('Failed to convert idea to project. Please retry.', 'error');
     } finally {
       setConverting(false);
     }

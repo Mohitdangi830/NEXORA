@@ -121,12 +121,15 @@ export const WorkspaceShell: React.FC<{ children: React.ReactNode }> = ({ childr
   const [notifOpen, setNotifOpen] = useState(false);
   const [processingInviteId, setProcessingInviteId] = useState<string | null>(null);
   const wsMenuRef = useRef<HTMLDivElement | null>(null);
+  const mobileWsMenuRef = useRef<HTMLDivElement | null>(null);
   const notifMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (wsMenuOpen && wsMenuRef.current && !wsMenuRef.current.contains(target)) {
+      const insideDesktopWs = wsMenuRef.current?.contains(target) ?? false;
+      const insideMobileWs = mobileWsMenuRef.current?.contains(target) ?? false;
+      if (wsMenuOpen && !insideDesktopWs && !insideMobileWs) {
         setWsMenuOpen(false);
       }
       if (notifOpen && notifMenuRef.current && !notifMenuRef.current.contains(target)) {
@@ -208,7 +211,7 @@ export const WorkspaceShell: React.FC<{ children: React.ReactNode }> = ({ childr
     <div className="flex flex-col h-full">
       {/* Brand & Workspace Switcher */}
       <div className="h-14 px-3.5 border-b border-neutral-200 dark:border-[#1E222E] flex items-center justify-between gap-2 shrink-0">
-        <div className="relative flex-1 min-w-0" ref={isMobile ? undefined : wsMenuRef}>
+        <div className="relative flex-1 min-w-0" ref={isMobile ? mobileWsMenuRef : wsMenuRef}>
           <button
             type="button"
             onClick={() => setWsMenuOpen((o) => !o)}

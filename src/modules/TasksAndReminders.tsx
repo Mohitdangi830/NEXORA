@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { clampStr, logActivity, makeId, createNotification } from '../lib/workspaceService';
+import { clampStr, logActivity, makeId, createNotification, toLocalDateIso } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 import { CommentsPanel } from '../components/CommentsPanel';
 import type { PriorityLevel, ReminderItem, TaskItem, TaskStatus } from '../types/nexora';
@@ -69,7 +69,7 @@ export const TasksAndReminders: React.FC = () => {
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = toLocalDateIso();
 
   const liveSelectedTask = useMemo(
     () => (selectedTask ? tasks.find((t) => t.id === selectedTask.id) ?? null : null),
@@ -312,18 +312,27 @@ export const TasksAndReminders: React.FC = () => {
 
   const requestBrowserNotif = async () => {
     if (typeof Notification === 'undefined') return;
-    const result = await Notification.requestPermission();
-    setNotifPerm(result);
-    if (result === 'granted') {
-      new Notification('NEXORA Reminders Active', {
-        body: 'In-session browser notifications are enabled for your workspace.',
-      });
+    try {
+      const result = await Notification.requestPermission();
+      setNotifPerm(result);
+      if (result === 'granted') {
+        try {
+          new Notification('NEXORA Reminders Active', {
+            body: 'In-session browser notifications are enabled for your workspace.',
+          });
+        } catch {
+          // Browser notifications may be blocked in sandboxed iframes
+        }
+      }
+    } catch {
+      pushToast('Browser notification permission could not be requested.', 'info');
     }
   };
 
   const countdownLabel = (due?: string) => {
     if (!due) return 'No due date';
     const diffDays = Math.ceil((new Date(due).getTime() - new Date(todayIso).getTime()) / 86400000);
+    if (Number.isNaN(diffDays)) return due;
     if (diffDays < 0) return `${Math.abs(diffDays)}d overdue`;
     if (diffDays === 0) return 'Due today';
     if (diffDays === 1) return 'Due tomorrow';

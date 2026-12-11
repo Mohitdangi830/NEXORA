@@ -17,8 +17,6 @@ import {
   getGoogleAccessToken,
   subscribeGoogleAccessToken,
   testFirestoreConnection,
-  handleFirestoreError,
-  OperationType,
 } from '../lib/firebase';
 import { ensureUserProfileAndPersonalWorkspace } from '../lib/workspaceService';
 import type {
@@ -64,6 +62,7 @@ export interface ConfirmRequest {
 
 interface NexoraContextValue {
   user: User | null;
+  isEmailVerified: boolean;
   authReady: boolean;
   refreshAuthUser: () => Promise<boolean>;
   profile: UserProfile | null;
@@ -123,6 +122,7 @@ const NexoraContext = createContext<NexoraContextValue | null>(null);
 
 export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
+  const [isEmailVerified, setIsEmailVerified] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [memberships, setMemberships] = useState<UserMembership[]>([]);
@@ -176,6 +176,26 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setConfirmRequest(null);
   }, []);
 
+  const resetWorkspaceData = useCallback(() => {
+    setWorkspace(null);
+    setMembers([]);
+    setProjects([]);
+    setTasks([]);
+    setIdeas([]);
+    setEvents([]);
+    setOpportunities([]);
+    setReminders([]);
+    setFiles([]);
+    setFolders([]);
+    setAnnouncements([]);
+    setMeetingNotes([]);
+    setNotifications([]);
+    setActivityLogs([]);
+    setAutomationRules([]);
+    setAchievements([]);
+    firedRemindersRef.current.clear();
+  }, []);
+
   // Sync theme & accent attributes to <html>
   useEffect(() => {
     const html = document.documentElement;
@@ -213,18 +233,20 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     testFirestoreConnection();
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setUser(fbUser);
+      setIsEmailVerified(Boolean(fbUser?.emailVerified));
       if (!fbUser) {
         setProfile(null);
         setMemberships([]);
         setPendingInvitations([]);
         setActiveWorkspaceIdState(null);
-        setWorkspace(null);
-        setMembers([]);
+        setSelectedProjectId(null);
+        resetWorkspaceData();
         setAuthReady(true);
         return;
       }
 
       if (!fbUser.emailVerified) {
+        resetWorkspaceData();
         setAuthReady(true);
         return;
       }
@@ -240,7 +262,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     });
     return unsub;
-  }, [pushToast]);
+  }, [pushToast, resetWorkspaceData]);
 
   const refreshAuthUser = useCallback(async (): Promise<boolean> => {
     const current = auth.currentUser;
@@ -248,8 +270,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     await current.reload();
     await current.getIdToken(true);
     const refreshed = auth.currentUser;
-    setUser(refreshed ? ({ ...refreshed } as User) : null);
-    if (refreshed?.emailVerified) {
+    setUser(refreshed);
+    const verified = Boolean(refreshed?.emailVerified);
+    setIsEmailVerified(verified);
+    if (refreshed && verified) {
       try {
         const { defaultWorkspaceId } = await ensureUserProfileAndPersonalWorkspace(refreshed);
         setActiveWorkspaceIdState((prev) => prev || defaultWorkspaceId);
@@ -263,11 +287,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Subscribe to User Profile, Memberships, and Pending Invitations
   const uid = user?.uid ?? null;
-  const emailVerified = Boolean(user?.emailVerified);
   const userEmail = user?.email?.toLowerCase() ?? null;
 
   useEffect(() => {
-    if (!authReady || !uid || !emailVerified) return;
+    if (!authReady || !uid || !isEmailVerified) return;
     const unsubs: Unsubscribe[] = [];
 
     unsubs.push(
@@ -282,7 +305,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             if (data.density) setDensity(data.density);
           }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`)
+        (err) => {
+          console.error(`Firestore listener error on users/${uid}:`, err);
+          pushToast('Could not sync user profile.', 'error');
+        }
       )
     );
 
@@ -296,7 +322,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             setActiveWorkspaceIdState((prev) => (prev && list.some((m) => m.workspaceId === prev) ? prev : list[0].workspaceId));
           }
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/memberships`)
+        (err) => {
+          console.error(`Firestore listener error on users/${uid}/memberships:`, err);
+          pushToast('Could not load workspace memberships.', 'error');
+        }
       )
     );
 
@@ -318,11 +347,12 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [authReady, uid, emailVerified, userEmail]);
+  }, [authReady, uid, isEmailVerified, userEmail, pushToast]);
 
   // Subscribe to Active Workspace & Subcollections
   useEffect(() => {
-    if (!authReady || !uid || !emailVerified || !activeWorkspaceId) return;
+    resetWorkspaceData();
+    if (!authReady || !uid || !isEmailVerified || !activeWorkspaceId) return;
     setDataLoading(true);
     const wsId = activeWorkspaceId;
     const unsubs: Unsubscribe[] = [];
@@ -343,7 +373,8 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         },
         (err) => {
           setDataLoading(false);
-          handleFirestoreError(err, OperationType.GET, `workspaces/${wsId}`);
+          console.error(`Firestore listener error on workspaces/${wsId}:`, err);
+          pushToast('Could not load workspace data. Check access permissions.', 'error');
         }
       )
     );
@@ -388,11 +419,11 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     bindSub<AchievementItem>('achievements', setAchievements, 40);
 
     return () => unsubs.forEach((u) => u());
-  }, [authReady, uid, emailVerified, activeWorkspaceId]);
+  }, [authReady, uid, isEmailVerified, activeWorkspaceId, resetWorkspaceData, pushToast]);
 
   // Live Reminder Engine: polls active/snoozed reminders every 30s and fires in-app + browser alerts
   useEffect(() => {
-    if (!authReady || !uid || !emailVerified) return;
+    if (!authReady || !uid || !isEmailVerified) return;
 
     const checkDueReminders = () => {
       const now = Date.now();
@@ -422,7 +453,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     checkDueReminders();
     const timer = window.setInterval(checkDueReminders, 30_000);
     return () => window.clearInterval(timer);
-  }, [authReady, uid, emailVerified, reminders, pushToast]);
+  }, [authReady, uid, isEmailVerified, reminders, pushToast]);
 
   const setActiveWorkspaceId = useCallback((id: string) => {
     setActiveWorkspaceIdState(id);
@@ -460,6 +491,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const value: NexoraContextValue = {
     user,
+    isEmailVerified,
     authReady,
     refreshAuthUser,
     profile,

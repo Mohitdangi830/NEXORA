@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { doc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { Sparkles, Upload, CheckSquare, BellPlus, Trash2, FileText, X, Check } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { clampStr, logActivity, makeId } from '../lib/workspaceService';
+import { clampStr, logActivity, makeId, toLocalDateIso, toLocalRemindAt } from '../lib/workspaceService';
 import { useNexora } from '../context/NexoraContext';
 import type { MeetingActionItem, MeetingNoteItem, PriorityLevel } from '../types/nexora';
 
@@ -13,16 +13,11 @@ interface ExtractedMeetingResult {
   followUpReminders?: Array<{ title: string; suggestedDate?: string }>;
 }
 
-function toLocalDateTimeInput(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 export const MeetingNotesAI: React.FC = () => {
   const { activeWorkspaceId, user, canEdit, canManage, meetingNotes, projects, members, pushToast, requestConfirm } = useNexora();
 
   const [title, setTitle] = useState('');
-  const [meetingDate, setMeetingDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [meetingDate, setMeetingDate] = useState(() => toLocalDateIso());
   const [projectId, setProjectId] = useState('');
   const [rawNotes, setRawNotes] = useState('');
 
@@ -43,12 +38,19 @@ export const MeetingNotesAI: React.FC = () => {
     if (!file) return;
     if (file.size > 500_000) {
       pushToast('Transcript file must be under 500 KB (.txt or .md).', 'error');
+      e.target.value = '';
       return;
     }
-    const text = await file.text();
-    setRawNotes(text.slice(0, 15000));
-    if (!title) setTitle(file.name.replace(/\.[^.]+$/, ''));
-    pushToast(`Loaded transcript from ${file.name}.`, 'info');
+    try {
+      const text = await file.text();
+      setRawNotes(text.slice(0, 15000));
+      if (!title) setTitle(file.name.replace(/\.[^.]+$/, ''));
+      pushToast(`Loaded transcript from ${file.name}.`, 'info');
+    } catch {
+      pushToast('Could not read transcript file.', 'error');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleAnalyzeWithGemini = async () => {
@@ -161,12 +163,11 @@ export const MeetingNotesAI: React.FC = () => {
     if (!activeWorkspaceId || !user || !canEdit || createdReminderKeys[key]) return;
     const remId = makeId('rem');
     try {
-      const defaultTomorrow = toLocalDateTimeInput(new Date(Date.now() + 86400000));
       await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'reminders', remId), {
         workspaceId: activeWorkspaceId,
         title: clampStr(rem.title, 180),
         notes: `Follow-up from meeting "${title || 'Meeting Notes'}".`,
-        remindAt: clampStr(rem.suggestedDate ? `${rem.suggestedDate}T09:00` : defaultTomorrow, 60),
+        remindAt: clampStr(toLocalRemindAt(rem.suggestedDate), 60),
         recurrence: 'One-time',
         status: 'Active',
         targetUid: user.uid,
